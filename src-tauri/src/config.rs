@@ -22,6 +22,9 @@ pub struct MillowConfig {
     /// Groq çıktısında tam cümleyle sesli kontrol
     #[serde(default = "default_true")]
     pub voice_control: bool,
+    /// Eski sürümdeki etkisiz true varsayılanını kullanıcı izninden ayırır.
+    #[serde(default)]
+    pub wakeword_version: u8,
     /// Uyandırma kelimesi aktif mi
     pub wakeword_enabled: bool,
     /// Uyandırma kelimesi
@@ -174,9 +177,10 @@ impl Default for MillowConfig {
             translation_target: "en".into(),
             commands_enabled: true,
             voice_control: true,
-            wakeword_enabled: true,
-            wakeword: "millow".into(),
-            wakeword_stop: "millow bye bye".into(),
+            wakeword_version: 1,
+            wakeword_enabled: false,
+            wakeword: "Milov".into(),
+            wakeword_stop: "Milov dur".into(),
             hotkey: "Alt+Space".into(),
             sample_rate: 16000,
             ai_editing: true,
@@ -197,6 +201,24 @@ impl Default for MillowConfig {
 }
 
 impl MillowConfig {
+    /// Eski ayarlar hiçbir zaman arka planda dinlemeyi başlatmamalı.
+    fn migrate_wakeword(&mut self) -> bool {
+        if self.wakeword_version == 1 {
+            return false;
+        }
+        self.wakeword_version = 1;
+        self.wakeword_enabled = false;
+        if self.wakeword.trim().is_empty() || self.wakeword.eq_ignore_ascii_case("millow") {
+            self.wakeword = "Milov".into();
+        }
+        if self.wakeword_stop.trim().is_empty()
+            || self.wakeword_stop.eq_ignore_ascii_case("millow bye bye")
+        {
+            self.wakeword_stop = "Milov dur".into();
+        }
+        true
+    }
+
     /// Ayarlar dosya yolu
     fn config_path() -> PathBuf {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
@@ -210,6 +232,7 @@ impl MillowConfig {
             let data = fs::read_to_string(&path).unwrap_or_default();
             let raw: serde_json::Value = serde_json::from_str(&data).unwrap_or_default();
             let mut config: Self = serde_json::from_value(raw.clone()).unwrap_or_default();
+            let wakeword_migrated = config.migrate_wakeword();
             let (supported_model, model_migrated) = normalize_model(&config.model);
             if model_migrated {
                 config.model = supported_model.into();
@@ -274,6 +297,7 @@ impl MillowConfig {
             }
 
             if (legacy_fields_present
+                || wakeword_migrated
                 || model_migrated
                 || legacy_hotkey
                 || missing_editing_mode
@@ -324,12 +348,38 @@ mod tests {
     }
 
     #[test]
+    fn legacy_wakeword_true_never_opts_in_to_background_uploads() {
+        assert!(!MillowConfig::default().wakeword_enabled);
+        for json in [
+            "{}",
+            r#"{"wakeword_enabled":true,"wakeword":"millow","wakeword_stop":"millow bye bye"}"#,
+            r#"{"wakeword_enabled":false}"#,
+        ] {
+            let mut config: MillowConfig = serde_json::from_str(json).unwrap();
+            assert!(config.migrate_wakeword());
+            assert!(!config.wakeword_enabled);
+            assert_eq!(config.wakeword, "Milov");
+            assert_eq!(config.wakeword_stop, "Milov dur");
+
+            config.wakeword_enabled = true;
+            let mut saved: MillowConfig =
+                serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+            assert!(!saved.migrate_wakeword());
+            assert!(saved.wakeword_enabled);
+        }
+    }
+
+    #[test]
     fn voice_control_defaults_on_and_preserves_explicit_opt_out() {
         let mut legacy: MillowConfig = serde_json::from_str("{}").unwrap();
         assert!(legacy.voice_control);
         legacy.voice_control = false;
         let json = serde_json::to_string(&legacy).unwrap();
-        assert!(!serde_json::from_str::<MillowConfig>(&json).unwrap().voice_control);
+        assert!(
+            !serde_json::from_str::<MillowConfig>(&json)
+                .unwrap()
+                .voice_control
+        );
     }
 
     #[test]
