@@ -12,6 +12,9 @@
 .setting-row { display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; border-bottom: 0.5px solid var(--separator); gap: 12px; }
 .setting-row:last-child { border-bottom: none; }
 .setting-row > span { font-size: 13px; color: var(--text-primary); white-space: nowrap; flex-shrink: 0; min-width: 130px; }
+#wake-privacy, #wake-usage { padding-top: 10px; color: var(--text-secondary); font-size: 12px; }
+#wake-privacy { color: var(--text-primary); }
+.setting-row.toggle input:disabled { opacity: 0.55; cursor: wait; }
 #voice-control-help { padding-top: 8px; color: var(--text-secondary); }
 .setting-help { padding: 0 16px 10px; border-bottom: 0.5px solid var(--separator); color: var(--text-tertiary); font-size: 11px; line-height: 1.4; }
 .setting-row input[type='text'], .setting-row input[type='password'] { flex: 1; text-align: right; background: var(--bg-secondary); border: 0.5px solid var(--separator); border-radius: var(--radius-sm); padding: 5px 10px; font-family: var(--font-mono); font-size: 12px; color: var(--text-primary); outline: none; min-width: 0; }

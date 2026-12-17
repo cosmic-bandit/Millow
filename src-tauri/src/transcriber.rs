@@ -1,5 +1,6 @@
 // Millow — Groq Whisper ASR + doğrudan Gemini düzenleme/transkripsiyon
 
+use crate::config::MillowConfig;
 use base64::Engine as _;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -55,6 +56,50 @@ impl GroqResponse {
         }
         (joined, complete)
     }
+}
+
+/// Atılan bir parçanın metnini çağırana bile döndürme.
+#[derive(PartialEq, Eq)]
+pub enum WakeInput {
+    Discard,
+    Stop,
+    Speech(String),
+}
+
+fn wake_input(response: GroqResponse, config: &MillowConfig) -> WakeInput {
+    fn separator(c: char) -> bool {
+        c.is_whitespace() || ",.!?:;…".contains(c)
+    }
+    fn folded(text: &str) -> String {
+        text.replace('İ', "i").replace('I', "ı").to_lowercase()
+    }
+    fn after_prefix<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
+        let (first, rest) = text.trim_start_matches(separator).split_once(separator)?;
+        let token = folded(first);
+        let known = matches!(
+            token.replace('ı', "i").as_str(),
+            "milov" | "millow" | "milo" | "milof"
+        );
+        (known || token == folded(keyword.trim())).then(|| rest.trim_start_matches(separator))
+    }
+
+    let (text, complete) = response.into_transcript();
+    if !complete {
+        return WakeInput::Discard;
+    }
+    let Some(rest) = after_prefix(&text, &config.wakeword) else {
+        return WakeInput::Discard;
+    };
+    let request = folded(rest.trim_matches(separator));
+    if request.is_empty() {
+        return WakeInput::Discard;
+    }
+    let stop =
+        after_prefix(&config.wakeword_stop, &config.wakeword).unwrap_or(&config.wakeword_stop);
+    if request == "dur" || request == folded(stop.trim_matches(separator)) {
+        return WakeInput::Stop;
+    }
+    WakeInput::Speech(rest.to_owned())
 }
 
 // ── Gemini API formatları (fallback) ──
@@ -559,6 +604,19 @@ impl GeminiTranscriber {
         }
     }
 
+    /// Sürekli dinlemede önce özgün Türkçe metni al. Gemini'ye ses
+    /// gönderen tek aşamalı yedeğe veya çeviri uç noktasına asla düşme.
+    pub fn listen(&self, wav: &[u8], config: &MillowConfig) -> Result<WakeInput, String> {
+        let key = self.groq_api_key.as_deref().ok_or("Groq anahtarı eksik")?;
+        let response = self.request_groq(
+            wav,
+            &TranscribeMode::Dictation,
+            &config.custom_dictionary,
+            key,
+        )?;
+        Ok(wake_input(response, config))
+    }
+
     /// ⚡ Groq Whisper — iki aşamalı transkripsiyon (ASR + Gemini Refinement)
     fn groq_transcribe(
         &self,
@@ -645,7 +703,7 @@ impl GeminiTranscriber {
         self.process_groq_text(raw_text, complete, mode, ctx, total_started)
     }
 
-    fn process_groq_text(
+    pub fn process_groq_text(
         &self,
         raw_text: String,
         complete: bool,
@@ -1039,6 +1097,109 @@ mod tests {
                 std::time::Instant::now(),
             )
             .unwrap()
+    }
+
+    fn wake(text: &str) -> WakeInput {
+        let response = GroqResponse {
+            text: Some(text.into()),
+            segments: None,
+        };
+        wake_input(response, &MillowConfig::default())
+    }
+
+    #[test]
+    fn wake_prefix_is_a_complete_first_word_and_preserves_the_remainder() {
+        for word in ["milov", "MİLOV", "MILO", "Millow", "Milof", "MİLO"] {
+            let input = wake(&format!(" {word}, Bugün İstanbul 12°C!"));
+            assert!(input == WakeInput::Speech("Bugün İstanbul 12°C!".into()));
+        }
+        for text in [
+            "",
+            "Milov",
+            "Milov?!",
+            "önce milov tıkla",
+            "Milov'un notu",
+            "miloş tıkla",
+            "milov2 dur",
+            "milova bas",
+            "millower tıkla",
+            "Tıkla",
+            "ses milov dur",
+        ] {
+            assert!(wake(text) == WakeInput::Discard);
+        }
+    }
+
+    #[test]
+    fn wake_stop_must_be_the_whole_request() {
+        for text in ["Milov dur", "MİLOV, DUR!", "Millow. Dur.", "milof dur"] {
+            assert!(wake(text) == WakeInput::Stop);
+        }
+        for text in [
+            "Milov durum",
+            "Milov dur dedim",
+            "Milo dur, yazmaya devam et",
+        ] {
+            assert!(matches!(wake(text), WakeInput::Speech(_)));
+        }
+        let config = MillowConfig {
+            wakeword: "Asistan".into(),
+            wakeword_stop: "Asistan bitir".into(),
+            ..MillowConfig::default()
+        };
+        let reply = serde_json::from_str(r#"{"text":"ASİSTAN, bitir!"}"#).unwrap();
+        assert!(wake_input(reply, &config) == WakeInput::Stop);
+    }
+
+    #[test]
+    fn removed_speech_cannot_manufacture_a_wake_prefix() {
+        for input in [
+            r#"{"segments":[{"text":"önce","no_speech_prob":0.7},{"text":"Milov tıkla","no_speech_prob":0.1}]}"#,
+            r#"{"text":"önce Milov dur","segments":[{"text":"Milov dur","no_speech_prob":0.1}]}"#,
+            r#"{"text":"Milov tıkla","segments":[{"text":"Milov tıkla","no_speech_prob":0.95}]}"#,
+        ] {
+            assert!(
+                wake_input(
+                    serde_json::from_str(input).unwrap(),
+                    &MillowConfig::default()
+                ) == WakeInput::Discard
+            );
+        }
+    }
+
+    #[test]
+    fn wake_never_falls_back_to_gemini_and_reuses_the_normal_pipeline() {
+        let transcriber = GeminiTranscriber::with_keys("test", None, Some("fake"));
+        let config = MillowConfig::default();
+        assert!(
+            matches!(transcriber.listen(&[], &config), Err(message) if message.contains("Groq"))
+        );
+        let ctx = TranscribeContext {
+            voice_control: true,
+            format_commands: true,
+            ..Default::default()
+        };
+        let process = |speech| {
+            let WakeInput::Speech(text) = wake(speech) else {
+                panic!()
+            };
+            transcriber
+                .process_groq_text(
+                    text,
+                    true,
+                    &TranscribeMode::Dictation,
+                    &ctx,
+                    std::time::Instant::now(),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            process("Milov sağ tıkla.").action.as_deref(),
+            Some("right_click")
+        );
+        let dictation = process("Milov sağ tıkla dedim yeni satır Devam");
+        assert_eq!(dictation.text, "sağ tıkla dedim\nDevam");
+        assert!(dictation.action.is_none());
     }
 
     #[test]

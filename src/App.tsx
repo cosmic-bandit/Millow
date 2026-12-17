@@ -51,6 +51,7 @@ interface MillowConfig {
   translation_target: string;
   commands_enabled: boolean;
   voice_control: boolean;
+  wakeword_version: number;
   wakeword_enabled: boolean;
   wakeword: string;
   wakeword_stop: string;
@@ -124,6 +125,7 @@ function App() {
   const [savedHotkey, setSavedHotkey] = useState("");
   const [secretStatus, setSecretStatus] = useState<SecretStatus>({ groq: false, gemini: false });
   const [secretInputs, setSecretInputs] = useState<Record<ApiProvider, string>>({ groq: "", gemini: "" });
+  const [wakeBusy, setWakeBusy] = useState(false);
   const [busyProvider, setBusyProvider] = useState<ApiProvider | null>(null);
   const notificationTimer = useRef<number | undefined>(undefined);
 
@@ -139,6 +141,13 @@ function App() {
     invoke<SecretStatus>("get_secret_status")
       .then(setSecretStatus)
       .catch((error) => setNotification(`Keychain okunamadı: ${error}`));
+  }, []);
+
+  useEffect(() => {
+    const unlisten = listen<boolean>("wakeword-changed", ({ payload }) => {
+      setConfig((current) => current && { ...current, wakeword_enabled: payload });
+    });
+    return () => { unlisten.then((remove) => remove()); };
   }, []);
 
   useEffect(() => () => {
@@ -211,7 +220,19 @@ function App() {
   };
 
   const updateConfig = (partial: Partial<MillowConfig>) => {
-    if (config) setConfig({ ...config, ...partial });
+    setConfig((current) => current && { ...current, ...partial });
+  };
+
+  const changeWakeword = async (enabled: boolean) => {
+    setWakeBusy(true);
+    try {
+      await invoke("set_wakeword_enabled", { enabled });
+      updateConfig({ wakeword_enabled: enabled });
+    } catch (error) {
+      showNotif(String(error));
+    } finally {
+      setWakeBusy(false);
+    }
   };
 
   const updateSecretInput = (provider: ApiProvider, value: string) => {
@@ -296,8 +317,13 @@ function App() {
           return;
         }
       }
-      await invoke("save_config", { newConfig: finalConfig });
-      setConfig(finalConfig);
+      try {
+        await invoke("save_config", { newConfig: finalConfig });
+      } catch (error) {
+        showNotif(String(error));
+        return;
+      }
+      setConfig((current) => current && { ...finalConfig, wakeword_enabled: current.wakeword_enabled });
       setSavedHotkey(finalConfig.hotkey);
       showNotif("Ayarlar kaydedildi");
       setShowSettings(false);
@@ -312,7 +338,7 @@ function App() {
             ‹ Geri
           </button>
           <span className="toolbar-title">Ayarlar</span>
-          <button className="toolbar-btn primary" onClick={saveSettings} disabled={busyProvider !== null}>
+          <button className="toolbar-btn primary" onClick={saveSettings} disabled={busyProvider !== null || wakeBusy}>
             Kaydet
           </button>
         </div>
@@ -482,6 +508,26 @@ function App() {
 
           {settingsTab === "audio" && (<>
             <div className="settings-group">
+              <label className="setting-row toggle">
+                <span>Uyandırma Kelimesi</span>
+                <input
+                  type="checkbox"
+                  aria-describedby="wake-privacy wake-usage"
+                  checked={config.wakeword_enabled}
+                  disabled={wakeBusy || busyProvider === "groq"}
+                  onChange={(event) => changeWakeword(event.target.checked)}
+                />
+              </label>
+              <p id="wake-privacy" className="setting-help">
+                Açıkken, duyulan konuşmalar transkripsiyon için Groq'a gönderilir.
+              </p>
+              <p id="wake-usage" className="setting-help">
+                {secretStatus.groq
+                  ? "Ayar hemen uygulanır. “Milov” diyerek başlayın. Dinlemeyi “Milov dur” diyerek veya menü çubuğundan kapatın."
+                  : "Önce Genel sekmesinde Groq anahtarınızı kaydedin."}
+              </p>
+            </div>
+            <div className="settings-group">
               <div className="settings-group-title">Ses Algılama</div>
               <label className="setting-row">
                 <span>Gürültü Toleransı</span>
@@ -578,12 +624,13 @@ function App() {
             </div>
           </div>
           <div className="status-label">
-            {status === "idle" && "Hazır"}
+            {status === "idle" && (config?.wakeword_enabled ? "Milov dinliyor" : "Hazır")}
             {status === "recording" && "Dinliyor…"}
             {status === "processing" && "İşleniyor…"}
           </div>
           <div className="status-hint">
-            {status === "idle" && (config?.hold_to_talk ? `${hotkeyLabel} basılı tutun` : `${hotkeyLabel} ile kaydı başlatın`)}
+            {status === "idle" && config?.wakeword_enabled && "Kapatmak için “Milov dur” deyin"}
+            {status === "idle" && !config?.wakeword_enabled && (config?.hold_to_talk ? `${hotkeyLabel} basılı tutun` : `${hotkeyLabel} ile kaydı başlatın`)}
             {status === "recording" && (config?.hold_to_talk ? "Konuşun, bırakınca durdurulur" : "Konuşun, bitince tekrar basın")}
             {status === "processing" && "Transkript ediliyor"}
           </div>

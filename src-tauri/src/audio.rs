@@ -5,11 +5,9 @@ use rubato::Resampler;
 use std::{sync::Arc, time::Instant};
 use webrtc_vad::{SampleRate, Vad, VadMode};
 
-// macOS'ta CoreAudio akışının tek sahibi AudioEngine'dir.
-struct StreamHolder {
-    _stream: cpal::Stream,
-}
-unsafe impl Send for StreamHolder {}
+// Sürekli arka plan gürültüsü konuşma sayılırsa belleğin büyümesini sınırla.
+// 48 kHz mono i16 için yaklaşık 16,5 MiB. Elle kayıt bu sınıra tabi değil.
+const MAX_WAKE_SECONDS: usize = 180;
 
 // fvad yalnızca InputBuffer kilidiyle, aynı anda tek yerden kullanılır.
 struct SendVad(Vad);
@@ -24,6 +22,9 @@ struct InputBuffer {
     pending: Vec<i16>,
     last_voice: Instant,
     voice_activity_count: u64,
+    over_limit: bool,
+    noise_tolerance: f32,
+    failed: bool,
 }
 
 impl InputBuffer {
@@ -38,6 +39,9 @@ impl InputBuffer {
             pending: Vec::with_capacity(frame_size),
             last_voice: Instant::now(),
             voice_activity_count: 0,
+            over_limit: false,
+            noise_tolerance: 0.15,
+            failed: false,
         }
     }
 
@@ -52,7 +56,8 @@ impl InputBuffer {
             // Yalnız VAD için 10 ms'lik çerçeveyi 48 kHz'e örnekle.
             // Asıl kayıt orijinal hızında kalır, WAV dönüşümü rubato ile yapılır.
             let mut converted = [0i16; 480];
-            let frame = if matches!(self.rate, 8_000 | 16_000 | 32_000 | 48_000) {
+            let native = matches!(self.rate, 8_000 | 16_000 | 32_000 | 48_000);
+            let frame = if native {
                 self.pending.as_slice()
             } else {
                 for (i, out) in converted.iter_mut().enumerate() {
@@ -66,7 +71,13 @@ impl InputBuffer {
                 }
                 &converted[..]
             };
-            if self.vad.0.is_voice_segment(frame).unwrap_or(false) {
+            // Desteklenmeyen hızlarda önceki gürültü eşiği ek filtre olarak kalır.
+            let loud = native
+                || self
+                    .pending
+                    .iter()
+                    .any(|s| s.unsigned_abs() > (self.noise_tolerance * 32767.0) as u16);
+            if self.vad.0.is_voice_segment(frame).unwrap_or(false) && loud {
                 self.last_voice = Instant::now();
                 self.voice_activity_count += 1;
             }
@@ -74,19 +85,65 @@ impl InputBuffer {
         }
     }
 
+    /// Watchdog kararı ve tamponu ayırma aynı VAD anlık görüntüsüne aittir.
+    fn poll(&mut self, background: bool, silence: f64, auto_stop: f64) -> Poll {
+        let quiet = self.last_voice.elapsed().as_secs_f64();
+        let rate = self.rate as usize;
+        let duration = self.samples.len() as f64 / rate as f64;
+        if background {
+            if self.voice_activity_count == 0 {
+                // Uzun sessizlikte yalnızca başlangıç hecelerini koruyacak ön pay.
+                if self.samples.len() > rate / 2 {
+                    self.samples.drain(..self.samples.len() - rate / 3);
+                }
+                return Poll::Waiting;
+            }
+            if self.samples.len() >= rate * MAX_WAKE_SECONDS || self.over_limit {
+                // Uzun konuşmayı ortadan kesip sonradan geçen "Milov"u
+                // yeni bir komuta dönüştürme. İlk gerçek duraklamayı bekle.
+                self.samples.clear();
+                self.over_limit = true;
+                if quiet >= 1.0 {
+                    self.drain();
+                    return Poll::Discard;
+                }
+                return Poll::Waiting;
+            }
+        }
+        if self.voice_activity_count > 0
+            && duration >= 0.25
+            && quiet >= crate::adaptive_flush_silence(duration, silence)
+        {
+            return Poll::Ready(self.drain());
+        }
+        if !background && quiet >= auto_stop {
+            return Poll::AutoStop;
+        }
+        Poll::Waiting
+    }
+
     fn drain(&mut self) -> Vec<i16> {
+        self.voice_activity_count = 0;
+        self.over_limit = false;
         self.pending.clear();
         std::mem::take(&mut self.samples)
     }
 }
 
+pub enum Poll {
+    Waiting,
+    Ready(Vec<i16>),
+    Discard,
+    AutoStop,
+}
+
 pub struct AudioEngine {
     buffer: Arc<Mutex<InputBuffer>>,
-    active_stream: Option<StreamHolder>,
+    active_stream: Option<cpal::Stream>,
 }
 
 impl AudioEngine {
-    pub fn new(_sample_rate: u32) -> Self {
+    pub fn new() -> Self {
         Self {
             buffer: Arc::new(Mutex::new(InputBuffer::new(16000))),
             active_stream: None,
@@ -97,7 +154,7 @@ impl AudioEngine {
         self.buffer.lock().rate
     }
 
-    pub fn start_recording(&mut self) -> Result<(), String> {
+    pub fn start_recording(&mut self, noise_tolerance: f32) -> Result<(), String> {
         if self.active_stream.is_some() {
             return Err("Zaten kayıt yapılıyor".into());
         }
@@ -110,8 +167,10 @@ impl AudioEngine {
         let config = input.config();
         let channels = config.channels as usize;
         let buffer = Arc::new(Mutex::new(InputBuffer::new(config.sample_rate.0)));
+        buffer.lock().noise_tolerance = noise_tolerance;
         let callback = Arc::clone(&buffer);
-        let failed = |err| eprintln!("Ses akışı hatası: {err}");
+        let error_buffer = Arc::clone(&buffer);
+        let failed = move |_| error_buffer.lock().failed = true;
         let stream = match input.sample_format() {
             cpal::SampleFormat::I16 => device.build_input_stream(
                 &config,
@@ -137,37 +196,50 @@ impl AudioEngine {
             .map_err(|e| format!("Akış başlatılamadı: {e}"))?;
         // play başarısız olursa akış açık görünmez, sonraki deneme serbesttir.
         self.buffer = buffer;
-        self.active_stream = Some(StreamHolder { _stream: stream });
+        self.active_stream = Some(stream);
         Ok(())
     }
 
-    pub fn stop_recording(&mut self) -> Vec<i16> {
-        self.active_stream = None;
+    /// Akış açık kalırken basılı tutma ve arka plan arasında yalıtılmış
+    /// bir sınır oluştur. WebRTC'nin iç geçmişi de eski kayıttan taşınmaz.
+    pub fn boundary(&mut self, keep_open: bool) -> Vec<i16> {
+        if !keep_open {
+            self.active_stream = None;
+        }
         let mut buffer = self.buffer.lock();
-        let mut samples = buffer.drain();
-        // Kısa komutlarda tuş bırakma sesini kes, en az 400 ms kalsın.
-        let rate = buffer.rate as usize;
+        let mut next = InputBuffer::new(buffer.rate);
+        next.noise_tolerance = buffer.noise_tolerance;
+        next.failed = buffer.failed;
+        std::mem::replace(&mut *buffer, next).samples
+    }
+
+    pub fn poll(&self, background: bool, config: &crate::config::MillowConfig) -> Poll {
+        let mut buffer = self.buffer.lock();
+        buffer.noise_tolerance = config.noise_tolerance;
+        buffer.poll(
+            background,
+            config.silence_duration as f64,
+            config.auto_stop_duration as f64,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn feed(&self, samples: &[i16], quiet_for: std::time::Duration) {
+        let mut buffer = self.buffer.lock();
+        buffer.push(samples.iter().copied());
+        buffer.last_voice -= quiet_for;
+    }
+
+    pub fn failed(&self) -> bool {
+        self.buffer.lock().failed
+    }
+
+    pub fn trim_tail(samples: &mut Vec<i16>, rate: u32) {
+        let rate = rate as usize;
         let tail = rate * 120 / 1000;
         if samples.len() > rate * 400 / 1000 + tail {
             samples.truncate(samples.len() - tail);
         }
-        samples
-    }
-
-    pub fn drain_samples(&self) -> Vec<i16> {
-        self.buffer.lock().drain()
-    }
-
-    pub fn samples_len(&self) -> usize {
-        self.buffer.lock().samples.len()
-    }
-
-    pub fn seconds_since_voice(&self) -> f64 {
-        self.buffer.lock().last_voice.elapsed().as_secs_f64()
-    }
-
-    pub fn voice_activity_count(&self) -> u64 {
-        self.buffer.lock().voice_activity_count
     }
 
     pub fn is_silent(samples: &[i16]) -> bool {
@@ -279,6 +351,50 @@ impl AudioEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_requires_vad_and_a_real_pause_even_after_long_silence() {
+        let mut buffer = InputBuffer::new(16000);
+        buffer.last_voice -= std::time::Duration::from_secs(3600);
+        buffer.samples = vec![1000; 32000]; // RMS yeterli olsa bile VAD onayı yok
+        assert!(matches!(buffer.poll(true, 0.7, 30.0), Poll::Waiting));
+        assert!(buffer.samples.len() <= 8000);
+        buffer.voice_activity_count = 1;
+        buffer.last_voice = Instant::now();
+        assert!(matches!(buffer.poll(true, 0.7, 30.0), Poll::Waiting));
+        buffer.last_voice -= std::time::Duration::from_secs(2);
+        assert!(matches!(buffer.poll(true, 0.7, 30.0), Poll::Ready(_)));
+        buffer.samples = vec![500; 16000];
+        assert!(matches!(buffer.poll(true, 0.7, 30.0), Poll::Waiting));
+        buffer.last_voice -= std::time::Duration::from_secs(40);
+        assert!(matches!(buffer.poll(false, 0.7, 30.0), Poll::AutoStop));
+    }
+
+    #[test]
+    fn oversized_wake_speech_is_discarded_through_the_next_pause() {
+        let mut buffer = InputBuffer::new(16000);
+        buffer.samples = vec![700; 16000 * MAX_WAKE_SECONDS];
+        buffer.voice_activity_count = 5;
+        assert!(matches!(buffer.poll(true, 0.7, 30.0), Poll::Waiting));
+        assert!(buffer.samples.is_empty());
+        buffer.samples = vec![700; 8000];
+        buffer.last_voice -= std::time::Duration::from_secs(2);
+        assert!(matches!(buffer.poll(true, 0.7, 30.0), Poll::Discard));
+        assert_eq!(buffer.voice_activity_count, 0);
+    }
+
+    #[test]
+    fn manual_boundary_resets_previous_samples_and_vad() {
+        let mut engine = AudioEngine::new();
+        engine.buffer.lock().push([10, 20, 30].into_iter());
+        engine.buffer.lock().voice_activity_count = 1;
+        assert_eq!(engine.boundary(true), [10, 20, 30]);
+        assert_eq!(engine.buffer.lock().voice_activity_count, 0);
+        assert!(engine.buffer.lock().pending.is_empty());
+        engine.buffer.lock().push([99].into_iter());
+        assert_eq!(engine.boundary(true), [99]);
+        assert!(engine.boundary(false).is_empty());
+    }
 
     #[test]
     fn rms_peak_and_full_scale_negative_samples() {

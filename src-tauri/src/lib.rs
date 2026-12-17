@@ -4,12 +4,13 @@
 mod audio;
 mod commander;
 mod config;
+mod recording;
 mod secrets;
 mod transcriber;
 mod typer;
 mod voice_control;
 
-use audio::AudioEngine;
+use recording::Input;
 use config::MillowConfig;
 use parking_lot::Mutex;
 use std::sync::OnceLock;
@@ -19,7 +20,7 @@ use std::sync::Arc;
 use tauri::{
     menu::{MenuBuilder, MenuEvent, MenuItemBuilder},
     tray::TrayIconBuilder,
-    AppHandle, Manager, WebviewWindow,
+    AppHandle, Manager,
 };
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
@@ -49,25 +50,33 @@ use transcriber::{GeminiTranscriber, TranscribeContext, TranscribeMode, Transcri
 
 /// Uygulama durumu
 pub struct AppState {
-    audio_engine: Mutex<AudioEngine>,
+    inputs: std::sync::mpsc::Sender<Input>,
+    manual_active: std::sync::atomic::AtomicBool,
+    wake_epoch: std::sync::atomic::AtomicU64,
     config: Mutex<MillowConfig>,
     /// Mevcut mod: "dictation", "translate", "command"
     current_mode: Mutex<String>,
-    /// Kayıt başladığında aktif olan uygulama
-    source_app: Mutex<Option<String>>,
-    /// Kayıt durumu
-    is_recording: Mutex<bool>,
-    is_processing: std::sync::atomic::AtomicBool,
     /// Pencere görünür mü (rdev crash fix)
     window_visible: std::sync::atomic::AtomicBool,
-    /// Debounce: son kayıt başlama zamanı
-    last_record_start: Mutex<std::time::Instant>,
     /// Oturum Bağlamı (son transkript edilen metin)
     last_transcription: Mutex<Option<String>>,
     last_scroll: Mutex<Option<voice_control::LastScroll>>,
 }
 
 impl AppState {
+    fn new(config: MillowConfig, inputs: std::sync::mpsc::Sender<Input>) -> Self {
+        Self {
+            inputs,
+            manual_active: std::sync::atomic::AtomicBool::new(false),
+            wake_epoch: std::sync::atomic::AtomicU64::new(0),
+            config: Mutex::new(config),
+            current_mode: Mutex::new("dictation".into()),
+            window_visible: std::sync::atomic::AtomicBool::new(false),
+            last_transcription: Mutex::new(None),
+            last_scroll: Mutex::new(None),
+        }
+    }
+
     fn execute_command(&self, result: &TranscribeResult) -> Result<String, String> {
         let action = result
             .action
@@ -137,94 +146,6 @@ fn is_unknown_command(result: &TranscribeResult) -> bool {
             .unwrap_or(true)
 }
 
-/// Segment flush: mevcut buffer'ı transkript edip yapıştır, kayda devam et
-pub fn flush_segment(state: Arc<AppState>) {
-    use std::sync::atomic::Ordering;
-    if state.is_processing.load(Ordering::SeqCst) {
-        println!("⚠️  Zaten işleniyor, segment flush atlanıyor");
-        return;
-    }
-    
-    let samples = state.audio_engine.lock().drain_samples();
-    if samples.is_empty() {
-        println!("⏭️  Segment boş, atlanıyor");
-        return;
-    }
-    
-    // Ses seviyesi kontrolü — sessiz segmentleri atla (API hallucination önleme)
-    if AudioEngine::is_silent(&samples) {
-        return;
-    }
-    
-    state.is_processing.store(true, Ordering::SeqCst);
-    
-    let config = state.config.lock().clone();
-    let actual_rate = state.audio_engine.lock().get_actual_sample_rate();
-    let wav_bytes = match AudioEngine::samples_to_wav(&samples, actual_rate) {
-        Ok(b) => b,
-        Err(e) => {
-            println!("❌ Segment WAV hatası: {}", e);
-            state.is_processing.store(false, Ordering::SeqCst);
-            return;
-        }
-    };
-    
-    let duration = samples.len() as f32 / config.sample_rate as f32;
-    println!("📝 Segment flush: {:.1}s ses transkript ediliyor…", duration);
-    
-    let mode = configured_transcribe_mode(&state.current_mode.lock(), &config);
-    
-    let ctx = build_context(&config, &state);
-    let transcriber = Arc::new(GeminiTranscriber::new(&config.model));
-    
-    let state_proc = Arc::clone(&state);
-    std::thread::spawn(move || {
-        let t_start = std::time::Instant::now();
-        match transcriber.transcribe(&wav_bytes, &mode, &ctx) {
-            Ok(result) => {
-                println!("📝 Segment sonuç ({:.1}s): {:?}", t_start.elapsed().as_secs_f64(), result);
-                if result.result_type == "command" {
-                    if is_unknown_command(&result) {
-                        notify("Komut anlaşılamadı", &result.text);
-                    } else {
-                        match state_proc.execute_command(&result) {
-                            Ok(message) => notify("Komut çalıştırıldı", &message),
-                            Err(error) => notify("Komut hatası", &error),
-                        }
-                    }
-                    state_proc.is_processing.store(false, Ordering::SeqCst);
-                    return;
-                }
-                if !result.text.is_empty() {
-                    *state_proc.last_transcription.lock() = Some(result.text.clone());
-                    let cfg = state_proc.config.lock().clone();
-                    let final_text = if cfg.newline_after_segment {
-                        format!("{}
-", result.text)
-                    } else {
-                        result.text.clone()
-                    };
-                    match typer::AutoTyper::new() {
-                        Ok(t) => {
-                            // Segment flushta focus vermeye gerek yok, doğrudan mevcut odağa yapıştır (hız için)
-                            if let Err(e) = t.type_text_to_app(&final_text, None) {
-                                println!("❌ Segment yazma hatası: {}", e);
-                            } else {
-                                println!("✅ Segment yazıldı: {}", result.text);
-                            }
-                        }
-                        Err(e) => println!("❌ AutoTyper hatası: {}", e),
-                    }
-                }
-            }
-            Err(e) => {
-                println!("❌ Segment transkript hatası: {}", e);
-            }
-        }
-        state_proc.is_processing.store(false, Ordering::SeqCst);
-    });
-}
-
 /// Kullanıcı ayarını üst sınır olarak koruyup konuşma uzunluğuna göre daha hızlı
 /// bir bitiş eşiği seçer. Karar yalnızca WebRTC VAD gerçek ses algıladıktan sonra
 /// kullanılır; kayıt başlangıcındaki sessizlik segment üretmez.
@@ -239,205 +160,6 @@ fn adaptive_flush_silence(audio_duration: f64, configured_silence: f64) -> f64 {
     };
 
     configured.min(adaptive_target).max(0.5)
-}
-
-/// Watchdog: WebRTC VAD aktivitesi, adaptif sessizlik ve otomatik durdurma
-/// sürelerine göre segment flush işlemlerini yönetir.
-fn start_watchdog(state: Arc<AppState>) {
-    std::thread::spawn(move || {
-        let cfg = state.config.lock().clone();
-        let configured_flush_threshold = cfg.silence_duration as f64;
-        let stop_threshold = cfg.auto_stop_duration as f64;
-        let mut had_voice = false;
-        let mut segment_flushed = false;
-        let mut observed_voice_count = 0;
-        
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            let is_rec = *state.is_recording.lock();
-            if !is_rec { break; }
-            
-            let (silence_secs, actual_rate, samples_count, voice_count) = {
-                let audio = state.audio_engine.lock();
-                (
-                    audio.seconds_since_voice(),
-                    audio.get_actual_sample_rate(),
-                    audio.samples_len(),
-                    audio.voice_activity_count(),
-                )
-            };
-            let audio_duration = samples_count as f64 / actual_rate as f64;
-
-            if voice_count > observed_voice_count {
-                observed_voice_count = voice_count;
-                had_voice = true;
-                segment_flushed = false;
-            }
-            
-            // ── Segment Flush Kararı ──
-            // WebRTC VAD ses algılamadıysa sessiz buffer API'ye gönderilmez.
-            // Sürekli konuşma 6 saniyede zorla kesilmez; VAD'in gerçek bir konuşma
-            // sonu/duraklama bildirmesi beklenir.
-            let flush_threshold =
-                adaptive_flush_silence(audio_duration, configured_flush_threshold);
-            let should_flush = had_voice
-                && !segment_flushed
-                && silence_secs >= flush_threshold;
-
-            if should_flush && audio_duration >= 0.25 {
-                println!(
-                    "📝 VAD segment flush (audio_len={:.1}s, silence={:.2}s, threshold={:.2}s)",
-                    audio_duration, silence_secs, flush_threshold
-                );
-                flush_segment(Arc::clone(&state));
-                segment_flushed = true;
-                had_voice = false;
-            }
-            
-            // ── Otomatik Durdurma Kararı ──
-            if silence_secs >= stop_threshold {
-                println!("🔇 {:.0}s sessizlik — otomatik durdurma", stop_threshold);
-                notify("🔇 Sessizlik", &format!("{:.0}s ses gelmedi, durduruldu", stop_threshold));
-                toggle_recording(Arc::clone(&state));
-                break;
-            }
-        }
-    });
-}
-
-/// Kaydı başlat/durdur ve transkript et (Rust tarafında tam döngü)
-pub fn toggle_recording(state: Arc<AppState>) {
-    use std::sync::atomic::Ordering;
-    
-    let mut is_rec_guard = state.is_recording.lock();
-    let is_rec = *is_rec_guard;
-    println!("⏺️  toggle_recording çağrıldı (is_recording: {})", is_rec);
-
-    if is_rec {
-        // ── Durdurma işlemi: is_processing durumuna bakılmaksızın anında durdur ──
-        *is_rec_guard = false;
-        drop(is_rec_guard); // Kilidi hemen serbest bırak
-
-        let samples = state.audio_engine.lock().stop_recording();
-        if samples.is_empty() {
-            println!("❌ Ses kaydı boş");
-            notify("Ses kaydı boş", "Mikrofona konuştuğunuzdan emin olun");
-            return;
-        }
-
-        // Sessizlik/gürültü kontrolü (API'ye boş gitmesini önle)
-        if AudioEngine::is_silent(&samples) {
-            return;
-        }
-
-        state.is_processing.store(true, Ordering::SeqCst);
-        let config = state.config.lock().clone();
-        let actual_rate = state.audio_engine.lock().get_actual_sample_rate();
-        let wav_bytes = match AudioEngine::samples_to_wav(&samples, actual_rate) {
-            Ok(b) => b,
-            Err(e) => {
-                println!("❌ WAV dönüşüm hatası: {}", e);
-                state.is_processing.store(false, Ordering::SeqCst);
-                notify("Hata", &e);
-                return;
-            }
-        };
-
-        let duration = samples.len() as f32 / config.sample_rate as f32;
-        println!("✅ {} saniye ses kaydedildi, transkript ediliyor…", duration);
-        notify("İşleniyor…", &format!("{:.1}s ses transkript ediliyor", duration));
-
-        // Mod belirle
-        let mode = configured_transcribe_mode(&state.current_mode.lock(), &config);
-
-        // P1-P7: Bağlam oluştur
-        let ctx = build_context(&config, &state);
-
-        let transcriber = Arc::new(GeminiTranscriber::new(&config.model));
-
-        let state_internal = Arc::clone(&state);
-        let state_proc = Arc::clone(&state);
-        std::thread::spawn(move || {
-            let t_start = std::time::Instant::now();
-            match transcriber.transcribe(&wav_bytes, &mode, &ctx) {
-                Ok(result) => {
-                    println!("📝 Sonuç ({:.1}s): {:?}", t_start.elapsed().as_secs_f64(), result);
-                    match result.result_type.as_str() {
-                        "dictation" => {
-                            if !result.text.is_empty() {
-                                *state_internal.last_transcription.lock() = Some(result.text.clone());
-                                match typer::AutoTyper::new() {
-                                    Ok(t) => {
-                                        let src_app = state_internal.source_app.lock().clone();
-                                        if let Err(e) =
-                                            t.type_text_to_app(&result.text, src_app.as_deref())
-                                        {
-                                            println!("❌ Yazma hatası: {}", e);
-                                            notify("Yazma hatası", &e);
-                                        } else {
-                                            println!("✅ Yazıldı: {}", result.text);
-                                            notify("✅ Yazıldı", &result.text);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        println!("❌ Typer hatası: {}", e);
-                                        notify("Typer hatası", &e);
-                                    }
-                                }
-                            }
-                        }
-                        "command" => {
-                            if is_unknown_command(&result) {
-                                notify("Komut anlaşılamadı", &result.text);
-                            } else if let Some(ref action) = result.action {
-                                match state_proc.execute_command(&result) {
-                                    Ok(msg) => {
-                                        println!("✅ Komut: {} → {}", action, msg);
-                                        notify("Komut çalıştırıldı", &msg);
-                                    }
-                                    Err(e) => {
-                                        println!("❌ Komut hatası: {}", e);
-                                        notify("Komut hatası", &e);
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                Err(e) => {
-                    println!("❌ Transkripsiyon hatası: {}", e);
-                    notify("Transkripsiyon hatası", &e);
-                }
-            }
-            state_proc.is_processing.store(false, std::sync::atomic::Ordering::SeqCst);
-        });
-    } else {
-        // ── Başlatma işlemi: Eğer hala önceki işlem yazılıyorsa başlatma ──
-        if state.is_processing.load(Ordering::SeqCst) {
-            println!("⚠️  Önceki metin hala yazılıyor, yeni kayıt başlatılamaz");
-            return;
-        }
-
-        match state.audio_engine.lock().start_recording() {
-            Ok(_) => {
-                // Kayıt başlamadan önceki aktif uygulamayı kaydet
-                *state.source_app.lock() = get_active_app();
-                *is_rec_guard = true;
-                drop(is_rec_guard); // Kilidi serbest bırak
-                println!("🎙️  Kayıt başladı!");
-                std::thread::spawn(|| { notify("🎙️ Kayıt", "Konuşma bitince yazar, 30s sessizlikte kapanır"); });
-                
-                // Watchdog'u başlat
-                start_watchdog(Arc::clone(&state));
-            }
-            Err(e) => {
-                let err_msg = e.to_string();
-                println!("❌ Kayıt başlatılamadı: {}", err_msg);
-                notify("Mikrofon hatası", &err_msg);
-            }
-        }
-    }
 }
 
 /// macOS bildirimi göster
@@ -459,70 +181,39 @@ fn notify(title: &str, message: &str) {
         .output();
 }
 
+async fn capture_request<T>(
+    state: &AppState,
+    event: impl FnOnce(tokio::sync::oneshot::Sender<Result<T, String>>) -> Input,
+) -> Result<T, String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    state.inputs.send(event(reply))
+        .map_err(|_| "Mikrofon yöneticisi kapalı")?;
+    result.await.map_err(|_| "Kayıt işlemi yarıda kaldı")?
+}
+
 #[tauri::command]
-fn start_recording(state: tauri::State<'_, Arc<AppState>>) -> Result<String, String> {
-    state.audio_engine.lock().start_recording()?;
-    *state.source_app.lock() = get_active_app();
-    *state.is_recording.lock() = true;
-    Ok("Kayıt başladı".into())
+async fn start_recording(state: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
+    capture_request(&state, Input::Start).await
 }
 
 #[tauri::command]
 async fn stop_and_transcribe(
     state: tauri::State<'_, Arc<AppState>>,
-) -> Result<serde_json::Value, String> {
-    // reqwest::blocking ve macOS komutları Tauri'nin async iş parçacığında çalışamaz.
-    let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || finish_recording(state))
-        .await
-        .map_err(|error| format!("Kayıt işlenemedi: {error}"))?
+) -> Result<TranscribeResult, String> {
+    capture_request(&state, Input::Finish).await
 }
 
-fn finish_recording(state: Arc<AppState>) -> Result<serde_json::Value, String> {
-    *state.is_recording.lock() = false;
-
-    let (wav_bytes, is_silent) = {
-        let mut audio = state.audio_engine.lock();
-        let samples = audio.stop_recording();
-        if samples.is_empty() {
-            return Err("Ses kaydı boş".into());
-        }
-        if AudioEngine::is_silent(&samples) {
-            (Vec::new(), true)
-        } else {
-            let actual_rate = audio.get_actual_sample_rate();
-            (AudioEngine::samples_to_wav(&samples, actual_rate)?, false)
-        }
-    };
-
-    if is_silent {
-        println!("⏭️ [CMD] Kayıt çok sessiz, transkripsiyon atlanıyor");
-        return Ok(serde_json::json!({
-            "result_type": "dictation",
-            "text": "",
-            "action": null,
-            "params": null
-        }));
-    }
-
-    let config = state.config.lock().clone();
-    let transcriber = GeminiTranscriber::new(&config.model);
-    let mode = configured_transcribe_mode(&state.current_mode.lock(), &config);
-    let ctx = build_context(&config, &state);
-    let result = transcriber.transcribe(&wav_bytes, &mode, &ctx)?;
-    if is_unknown_command(&result) {
-        println!("ℹ️ Komut anlaşılamadı: {}", result.text);
-    } else if result.result_type == "command" {
-        state.execute_command(&result)?;
-    } else if !result.text.is_empty() {
-        *state.last_transcription.lock() = Some(result.text.clone());
-    }
-    Ok(serde_json::to_value(&result).unwrap_or_default())
+#[tauri::command]
+async fn set_wakeword_enabled(
+    state: tauri::State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<(), String> {
+    capture_request(&state, |reply| Input::SetWake(enabled, Some(reply))).await
 }
 
 #[tauri::command]
 fn is_recording_cmd(state: tauri::State<'_, Arc<AppState>>) -> bool {
-    *state.is_recording.lock()
+    state.manual_active.load(std::sync::atomic::Ordering::Acquire)
 }
 
 #[tauri::command]
@@ -531,13 +222,20 @@ fn get_config(state: tauri::State<'_, Arc<AppState>>) -> MillowConfig {
 }
 
 #[tauri::command]
-fn save_config(state: tauri::State<'_, Arc<AppState>>, new_config: MillowConfig) {
+fn save_config(
+    state: tauri::State<'_, Arc<AppState>>,
+    mut new_config: MillowConfig,
+) -> Result<(), String> {
     let mut config = state.config.lock();
+    // Sesle/tray ile kapatılmış dinlemeyi eski bir ayarlar formu açamaz.
+    new_config.wakeword_enabled = config.wakeword_enabled;
+    new_config.wakeword_version = config.wakeword_version;
+    new_config.try_save()?;
     if !new_config.voice_control {
         *state.last_scroll.lock() = None;
     }
-    *config = new_config.clone();
-    new_config.save();
+    *config = new_config;
+    Ok(())
 }
 
 #[tauri::command]
@@ -553,8 +251,14 @@ fn set_api_secret(provider: String, value: String) -> Result<secrets::SecretStat
 }
 
 #[tauri::command]
-fn delete_api_secret(provider: String) -> Result<secrets::SecretStatus, String> {
+async fn delete_api_secret(
+    state: tauri::State<'_, Arc<AppState>>,
+    provider: String,
+) -> Result<secrets::SecretStatus, String> {
     let kind = secrets::SecretKind::parse(&provider)?;
+    if kind == secrets::SecretKind::Groq {
+        capture_request(&state, |reply| Input::SetWake(false, Some(reply))).await?;
+    }
     secrets::delete_secret(kind)?;
     secrets::secret_status()
 }
@@ -584,36 +288,13 @@ fn register_global_hotkey(
     hotkey: &str,
 ) -> Result<(), tauri_plugin_global_shortcut::Error> {
     app.global_shortcut().on_shortcut(hotkey, move |_app, _shortcut, event| {
-        let hold_mode = state.config.lock().hold_to_talk;
-        if hold_mode {
-            match event.state {
-                tauri_plugin_global_shortcut::ShortcutState::Pressed => {
-                    let is_rec = *state.is_recording.lock();
-                    let elapsed = state.last_record_start.lock().elapsed();
-                    if !is_rec && elapsed.as_millis() > 500 {
-                        *state.last_record_start.lock() = std::time::Instant::now();
-                        let state = state.clone();
-                        std::thread::spawn(move || match state.audio_engine.lock().start_recording() {
-                            Ok(_) => {
-                                *state.source_app.lock() = get_active_app();
-                                *state.is_recording.lock() = true;
-                                println!("🎙️  Kayıt başladı (basılı tutma)");
-                            }
-                            Err(e) => println!("❌ Kayıt hatası: {}", e),
-                        });
-                    }
-                }
-                tauri_plugin_global_shortcut::ShortcutState::Released => {
-                    if *state.is_recording.lock() {
-                        let state = state.clone();
-                        std::thread::spawn(move || toggle_recording(state));
-                    }
-                }
-            }
-        } else if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
-            let state = state.clone();
-            std::thread::spawn(move || toggle_recording(state));
-        }
+        use tauri_plugin_global_shortcut::ShortcutState;
+        let input = match event.state {
+            ShortcutState::Pressed if state.config.lock().hold_to_talk => Input::Press,
+            ShortcutState::Pressed => Input::Toggle,
+            ShortcutState::Released => Input::Release,
+        };
+        let _ = state.inputs.send(input);
     })
 }
 
@@ -727,21 +408,9 @@ fn set_auto_launch(state: tauri::State<'_, Arc<AppState>>, enabled: bool) -> Res
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let config = MillowConfig::load();
-    let sample_rate = config.sample_rate;
+    let (inputs, events) = std::sync::mpsc::channel();
 
-    let app_state = Arc::new(AppState {
-        audio_engine: Mutex::new(AudioEngine::new(sample_rate)),
-        config: Mutex::new(config),
-        current_mode: Mutex::new("dictation".into()),
-        source_app: Mutex::new(None),
-        is_recording: Mutex::new(false),
-        is_processing: std::sync::atomic::AtomicBool::new(false),
-        window_visible: std::sync::atomic::AtomicBool::new(false),
-        last_record_start: Mutex::new(std::time::Instant::now()),
-        last_transcription: Mutex::new(None),
-        last_scroll: Mutex::new(None),
-    });
-
+    let app_state = Arc::new(AppState::new(config, inputs));
     let state_for_manager = app_state.clone();
 
     let app = tauri::Builder::default()
@@ -753,6 +422,7 @@ pub fn run() {
             start_recording,
             stop_and_transcribe,
             is_recording_cmd,
+            set_wakeword_enabled,
             get_config,
             save_config,
             get_secret_status,
@@ -776,6 +446,9 @@ pub fn run() {
             // ── Menü Oluştur ──
             let toggle = MenuItemBuilder::with_id("toggle", "Kayıt Başlat/Durdur")
                 .build(app)?;
+            let stop_wake = MenuItemBuilder::with_id("stop_wake", "Uyandırma Kelimesini Kapat")
+                .enabled(false)
+                .build(app)?;
             let mode_dictation =
                 MenuItemBuilder::with_id("mode_dictation", "Yazdırma Modu").build(app)?;
             let mode_translate =
@@ -794,6 +467,7 @@ pub fn run() {
             let menu = MenuBuilder::new(app)
                 .items(&[
                     &toggle,
+                    &stop_wake,
                     &sep1,
                     &mode_dictation,
                     &mode_translate,
@@ -817,11 +491,10 @@ pub fn run() {
                 .on_menu_event(move |app: &AppHandle, event: MenuEvent| {
                     match event.id().as_ref() {
                         "toggle" => {
-                            let state = state_for_tray.clone();
-                            std::thread::spawn(move || {
-            let t_start = std::time::Instant::now();
-                                toggle_recording(state);
-                            });
+                            let _ = state_for_tray.inputs.send(Input::Toggle);
+                        }
+                        "stop_wake" => {
+                            let _ = state_for_tray.inputs.send(Input::SetWake(false, None));
                         }
                         "mode_dictation" => {
                             *state_for_tray.current_mode.lock() = "dictation".into();
@@ -904,28 +577,7 @@ pub fn run() {
                                 println!("🎹 Double-tap Fn algılandı! ({:.0}ms)", elapsed.as_millis());
                                 *last = now - std::time::Duration::from_secs(10);
                                 
-                                let is_rec = *state_cb.is_recording.lock();
-                                if !is_rec {
-                                    let state_start = Arc::clone(&state_cb);
-                                    std::thread::spawn(move || {
-                                        match state_start.audio_engine.lock().start_recording() {
-                                            Ok(_) => {
-                                                *state_start.source_app.lock() = get_active_app();
-                                                *state_start.is_recording.lock() = true;
-                                                println!("🎙️  Fn kayıt başladı (hedef: {:?})", state_start.source_app.lock());
-                                                std::thread::spawn(|| { notify("🎙️ Kayıt", "Konuşma bitince yazar, 30s sessizlikte kapanır"); });
-                                                
-                                                start_watchdog(Arc::clone(&state_start));
-                                            }
-                                            Err(e) => println!("❌ Fn kayıt hatası: {}", e),
-                                        }
-                                    });
-                                } else {
-                                    let state_stop = Arc::clone(&state_cb);
-                                    std::thread::spawn(move || {
-                                        toggle_recording(state_stop);
-                                    });
-                                }
+                                let _ = state_cb.inputs.send(Input::Toggle);
                             } else {
                                 *last = now;
                             }
@@ -943,6 +595,7 @@ pub fn run() {
                 println!("🎹 NSEvent global monitor aktif — Fn double-tap dinleniyor");
             }
 
+            recording::start(state_for_manager.clone(), events, stop_wake);
             println!("🌿 Millow başlatıldı!");
             println!("   Kısayol: {}", hotkey_str);
             println!("   Tray menüsünden de kullanabilirsiniz");

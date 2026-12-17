@@ -317,13 +317,22 @@ impl MillowConfig {
 
     /// Ayarları dosyaya kaydet
     pub fn save(&self) {
+        if let Err(error) = self.try_save() {
+            eprintln!("{error}");
+        }
+    }
+
+    pub fn try_save(&self) -> Result<(), String> {
         let path = Self::config_path();
         if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent).map_err(|e| format!("Ayar dizini oluşturulamadı: {e}"))?;
         }
-        if let Ok(data) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(&path, data);
-        }
+        let data =
+            serde_json::to_vec_pretty(self).map_err(|e| format!("Ayarlar dönüştürülemedi: {e}"))?;
+        let temp = path.with_extension("json.tmp");
+        fs::write(&temp, data)
+            .and_then(|_| fs::rename(temp, path))
+            .map_err(|e| format!("Ayarlar kaydedilemedi: {e}"))
     }
 }
 
