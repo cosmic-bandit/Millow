@@ -1,316 +1,182 @@
-// Millow — Ses Kayıt Motoru
-// cpal ile mikrofon kaydı, WAV formatına çevirme
-
+// Millow — tek mikrofon akışı, WebRTC VAD ve WAV dönüşümü.
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::Stream;
 use parking_lot::Mutex;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use rubato::Resampler;
+use std::{sync::Arc, time::Instant};
+use webrtc_vad::{SampleRate, Vad, VadMode};
 
-/// Ses kayıt motoru durumu
-#[derive(Debug, Clone, PartialEq)]
-pub enum RecordingState {
-    Idle,
-    Recording,
+// macOS'ta CoreAudio akışının tek sahibi AudioEngine'dir.
+struct StreamHolder {
+    _stream: cpal::Stream,
+}
+unsafe impl Send for StreamHolder {}
+
+// fvad yalnızca InputBuffer kilidiyle, aynı anda tek yerden kullanılır.
+struct SendVad(Vad);
+unsafe impl Send for SendVad {}
+
+/// Örnekler ve bu örneklere ait VAD kararı tek kilit altında tutulur.
+struct InputBuffer {
+    samples: Vec<i16>,
+    rate: u32,
+    vad: SendVad,
+    frame_size: usize,
+    pending: Vec<i16>,
+    last_voice: Instant,
+    voice_activity_count: u64,
 }
 
-// Stream'i thread-safe tutmak için wrapper
-struct StreamHolder(Stream);
-unsafe impl Send for StreamHolder {}
-unsafe impl Sync for StreamHolder {}
+impl InputBuffer {
+    fn new(rate: u32) -> Self {
+        let vad_rate = SampleRate::try_from(rate as i32).unwrap_or(SampleRate::Rate48kHz);
+        let frame_size = (rate as usize / 100).max(1);
+        Self {
+            samples: Vec::new(),
+            rate,
+            vad: SendVad(Vad::new_with_rate_and_mode(vad_rate, VadMode::Aggressive)),
+            frame_size,
+            pending: Vec::with_capacity(frame_size),
+            last_voice: Instant::now(),
+            voice_activity_count: 0,
+        }
+    }
 
-struct SendVad(webrtc_vad::Vad);
-unsafe impl Send for SendVad {}
-unsafe impl Sync for SendVad {}
+    fn push(&mut self, mono: impl Iterator<Item = i16>) {
+        for sample in mono {
+            self.samples.push(sample);
+            self.pending.push(sample);
+            if self.pending.len() != self.frame_size {
+                continue;
+            }
+            // 44,1 kHz gibi hızlarda genlik tek başına konuşma kanıtı olamaz.
+            // Yalnız VAD için 10 ms'lik çerçeveyi 48 kHz'e örnekle.
+            // Asıl kayıt orijinal hızında kalır, WAV dönüşümü rubato ile yapılır.
+            let mut converted = [0i16; 480];
+            let frame = if matches!(self.rate, 8_000 | 16_000 | 32_000 | 48_000) {
+                self.pending.as_slice()
+            } else {
+                for (i, out) in converted.iter_mut().enumerate() {
+                    let pos = i * self.frame_size;
+                    let left = pos / 480;
+                    let right = (left + 1).min(self.frame_size - 1);
+                    let fraction = (pos % 480) as i32;
+                    *out = ((self.pending[left] as i32 * (480 - fraction)
+                        + self.pending[right] as i32 * fraction)
+                        / 480) as i16;
+                }
+                &converted[..]
+            };
+            if self.vad.0.is_voice_segment(frame).unwrap_or(false) {
+                self.last_voice = Instant::now();
+                self.voice_activity_count += 1;
+            }
+            self.pending.clear();
+        }
+    }
 
-/// Ses kayıt motoru
+    fn drain(&mut self) -> Vec<i16> {
+        self.pending.clear();
+        std::mem::take(&mut self.samples)
+    }
+}
+
 pub struct AudioEngine {
-    state: Arc<Mutex<RecordingState>>,
-    samples: Arc<Mutex<Vec<i16>>>,
-    actual_sample_rate: Arc<Mutex<u32>>,
-    /// Aktif stream — stop'ta drop edilir
-    active_stream: Mutex<Option<StreamHolder>>,
-    /// Son ses aktivitesi zamanı (sessizlik algılama için)
-    last_voice_activity: Arc<Mutex<std::time::Instant>>,
-    /// WebRTC VAD (ve desteklenmeyen hızlardaki fallback) tarafından algılanan
-    /// toplam ses aktivitesi. Watchdog gerçek konuşmayı kayıt başlangıcındaki
-    /// yapay zaman damgasından ayırmak için bu monoton sayacı kullanır.
-    voice_activity_count: Arc<AtomicU64>,
-    /// Ortam gürültüsü toleransı
-    noise_tolerance: Arc<Mutex<f32>>,
+    buffer: Arc<Mutex<InputBuffer>>,
+    active_stream: Option<StreamHolder>,
 }
 
 impl AudioEngine {
     pub fn new(_sample_rate: u32) -> Self {
         Self {
-            state: Arc::new(Mutex::new(RecordingState::Idle)),
-            samples: Arc::new(Mutex::new(Vec::new())),
-            actual_sample_rate: Arc::new(Mutex::new(16000)),
-            active_stream: Mutex::new(None),
-            last_voice_activity: Arc::new(Mutex::new(std::time::Instant::now())),
-            voice_activity_count: Arc::new(AtomicU64::new(0)),
-            noise_tolerance: Arc::new(Mutex::new(0.15)),
+            buffer: Arc::new(Mutex::new(InputBuffer::new(16000))),
+            active_stream: None,
         }
     }
 
     pub fn get_actual_sample_rate(&self) -> u32 {
-        *self.actual_sample_rate.lock()
+        self.buffer.lock().rate
     }
 
-    /// Kaydı başlat
-    pub fn start_recording(&self) -> Result<(), String> {
-        // Önceki stream varsa temizle
-        {
-            let mut stream_guard = self.active_stream.lock();
-            *stream_guard = None;
-        }
-
-        let mut state = self.state.lock();
-        if *state == RecordingState::Recording {
+    pub fn start_recording(&mut self) -> Result<(), String> {
+        if self.active_stream.is_some() {
             return Err("Zaten kayıt yapılıyor".into());
         }
-
-        self.samples.lock().clear();
-        *self.noise_tolerance.lock() = crate::config::MillowConfig::load().noise_tolerance;
-        *self.last_voice_activity.lock() = std::time::Instant::now();
-        self.voice_activity_count.store(0, Ordering::Relaxed);
-        *state = RecordingState::Recording;
-        drop(state); // Lock'u serbest bırak
-
-        let host = cpal::default_host();
-        let device = host
+        let device = cpal::default_host()
             .default_input_device()
             .ok_or("Mikrofon bulunamadı")?;
-
-        let default_config = device
+        let input = device
             .default_input_config()
-            .map_err(|e| format!("Mikrofon yapılandırması alınamadı: {}", e))?;
-
-        let device_sample_rate = default_config.sample_rate().0;
-        let device_channels = default_config.channels();
-        let sample_format = default_config.sample_format();
-
-        println!(
-            "🎙️  Mikrofon: {}Hz, {} kanal, {:?}",
-            device_sample_rate, device_channels, sample_format
-        );
-
-        *self.actual_sample_rate.lock() = device_sample_rate;
-
-        let config = cpal::StreamConfig {
-            channels: device_channels,
-            sample_rate: cpal::SampleRate(device_sample_rate),
-            buffer_size: cpal::BufferSize::Default,
-        };
-
-        let samples = self.samples.clone();
-        let state_clone = self.state.clone();
-        let channels = device_channels as usize;
-        let voice_ts = self.last_voice_activity.clone();
-        let voice_count = self.voice_activity_count.clone();
-        let noise_tol = *self.noise_tolerance.lock();
-        let silence_threshold: i16 = (noise_tol * 32767.0) as i16; // ~1.5% of max
-
-        let stream = match sample_format {
-            cpal::SampleFormat::I16 => {
-                let mut vad: Option<SendVad> = match device_sample_rate {
-                    8000 => Some(SendVad(webrtc_vad::Vad::new_with_rate_and_mode(
-                        webrtc_vad::SampleRate::Rate8kHz,
-                        webrtc_vad::VadMode::Aggressive,
-                    ))),
-                    16000 => Some(SendVad(webrtc_vad::Vad::new_with_rate_and_mode(
-                        webrtc_vad::SampleRate::Rate16kHz,
-                        webrtc_vad::VadMode::Aggressive,
-                    ))),
-                    32000 => Some(SendVad(webrtc_vad::Vad::new_with_rate_and_mode(
-                        webrtc_vad::SampleRate::Rate32kHz,
-                        webrtc_vad::VadMode::Aggressive,
-                    ))),
-                    48000 => Some(SendVad(webrtc_vad::Vad::new_with_rate_and_mode(
-                        webrtc_vad::SampleRate::Rate48kHz,
-                        webrtc_vad::VadMode::Aggressive,
-                    ))),
-                    _ => None,
-                };
-
-                let vad_frame_size = (device_sample_rate / 100) as usize;
-                let mut vad_buffer = Vec::new();
-
-                device.build_input_stream(
-                    &config,
-                    move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                        let current_state = state_clone.lock();
-                        if *current_state == RecordingState::Recording {
-                            let mono: Vec<i16> = if channels > 1 {
-                                data.chunks(channels)
-                                    .map(|frame| frame[0])
-                                    .collect()
-                            } else {
-                                data.to_vec()
-                            };
-
-                            if let Some(ref mut v) = vad {
-                                vad_buffer.extend_from_slice(&mono);
-                                while vad_buffer.len() >= vad_frame_size {
-                                    let frame: Vec<i16> = vad_buffer.drain(0..vad_frame_size).collect();
-                                    match v.0.is_voice_segment(&frame) {
-                                        Ok(true) => {
-                                            *voice_ts.lock() = std::time::Instant::now();
-                                            voice_count.fetch_add(1, Ordering::Relaxed);
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            } else {
-                                if mono.iter().any(|&s| s.abs() > silence_threshold) {
-                                    *voice_ts.lock() = std::time::Instant::now();
-                                    voice_count.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                            samples.lock().extend_from_slice(&mono);
-                        }
-                    },
-                    |err| eprintln!("Ses akışı hatası: {}", err),
-                    None,
-                )
-            }
-            cpal::SampleFormat::F32 => {
-                let samples2 = self.samples.clone();
-                let state_clone2 = self.state.clone();
-                let voice_ts2 = self.last_voice_activity.clone();
-                let voice_count2 = self.voice_activity_count.clone();
-                let silence_threshold_f: f32 = *self.noise_tolerance.lock();
-
-                let mut vad: Option<SendVad> = match device_sample_rate {
-                    8000 => Some(SendVad(webrtc_vad::Vad::new_with_rate_and_mode(
-                        webrtc_vad::SampleRate::Rate8kHz,
-                        webrtc_vad::VadMode::Aggressive,
-                    ))),
-                    16000 => Some(SendVad(webrtc_vad::Vad::new_with_rate_and_mode(
-                        webrtc_vad::SampleRate::Rate16kHz,
-                        webrtc_vad::VadMode::Aggressive,
-                    ))),
-                    32000 => Some(SendVad(webrtc_vad::Vad::new_with_rate_and_mode(
-                        webrtc_vad::SampleRate::Rate32kHz,
-                        webrtc_vad::VadMode::Aggressive,
-                    ))),
-                    48000 => Some(SendVad(webrtc_vad::Vad::new_with_rate_and_mode(
-                        webrtc_vad::SampleRate::Rate48kHz,
-                        webrtc_vad::VadMode::Aggressive,
-                    ))),
-                    _ => None,
-                };
-
-                let vad_frame_size = (device_sample_rate / 100) as usize;
-                let mut vad_buffer = Vec::new();
-
-                device.build_input_stream(
-                    &config,
-                    move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                        let current_state = state_clone2.lock();
-                        if *current_state == RecordingState::Recording {
-                            let mono: Vec<i16> = if channels > 1 {
-                                data.chunks(channels)
-                                    .map(|frame| (frame[0] * 32767.0).clamp(-32768.0, 32767.0) as i16)
-                                    .collect()
-                            } else {
-                                data.iter()
-                                    .map(|&s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16)
-                                    .collect()
-                            };
-
-                            if let Some(ref mut v) = vad {
-                                vad_buffer.extend_from_slice(&mono);
-                                while vad_buffer.len() >= vad_frame_size {
-                                    let frame: Vec<i16> = vad_buffer.drain(0..vad_frame_size).collect();
-                                    match v.0.is_voice_segment(&frame) {
-                                        Ok(true) => {
-                                            *voice_ts2.lock() = std::time::Instant::now();
-                                            voice_count2.fetch_add(1, Ordering::Relaxed);
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            } else {
-                                if data.iter().any(|&s| s.abs() > silence_threshold_f) {
-                                    *voice_ts2.lock() = std::time::Instant::now();
-                                    voice_count2.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                            samples2.lock().extend_from_slice(&mono);
-                        }
-                    },
-                    |err| eprintln!("Ses akışı hatası: {}", err),
-                    None,
-                )
-            }
-            _ => return Err(format!("Desteklenmeyen ses formatı: {:?}", sample_format)),
+            .map_err(|e| format!("Mikrofon yapılandırması alınamadı: {e}"))?;
+        let config = input.config();
+        let channels = config.channels as usize;
+        let buffer = Arc::new(Mutex::new(InputBuffer::new(config.sample_rate.0)));
+        let callback = Arc::clone(&buffer);
+        let failed = |err| eprintln!("Ses akışı hatası: {err}");
+        let stream = match input.sample_format() {
+            cpal::SampleFormat::I16 => device.build_input_stream(
+                &config,
+                move |data: &[i16], _| callback.lock().push(data.iter().step_by(channels).copied()),
+                failed,
+                None,
+            ),
+            cpal::SampleFormat::F32 => device.build_input_stream(
+                &config,
+                move |data: &[f32], _| {
+                    callback
+                        .lock()
+                        .push(data.iter().step_by(channels).map(|s| (s * 32767.0) as i16))
+                },
+                failed,
+                None,
+            ),
+            format => return Err(format!("Desteklenmeyen ses formatı: {format:?}")),
         }
-        .map_err(|e| format!("Ses akışı oluşturulamadı: {}", e))?;
-
-        stream.play().map_err(|e| format!("Akış başlatılamadı: {}", e))?;
-
-        // Stream'i sakla (drop edilene kadar kayıt devam eder)
-        *self.active_stream.lock() = Some(StreamHolder(stream));
-        println!("✅ Audio stream başlatıldı");
-
+        .map_err(|e| format!("Ses akışı oluşturulamadı: {e}"))?;
+        stream
+            .play()
+            .map_err(|e| format!("Akış başlatılamadı: {e}"))?;
+        // play başarısız olursa akış açık görünmez, sonraki deneme serbesttir.
+        self.buffer = buffer;
+        self.active_stream = Some(StreamHolder { _stream: stream });
         Ok(())
     }
 
-    /// Kaydı durdur ve örnekleri döndür
-    pub fn stop_recording(&self) -> Vec<i16> {
-        // State'i Idle yap
-        *self.state.lock() = RecordingState::Idle;
-
-        // Stream'i drop et — mikrofonu serbest bırakır
-        {
-            let mut stream_guard = self.active_stream.lock();
-            *stream_guard = None;
-            println!("🛑 Audio stream durduruldu");
+    pub fn stop_recording(&mut self) -> Vec<i16> {
+        self.active_stream = None;
+        let mut buffer = self.buffer.lock();
+        let mut samples = buffer.drain();
+        // Kısa komutlarda tuş bırakma sesini kes, en az 400 ms kalsın.
+        let rate = buffer.rate as usize;
+        let tail = rate * 120 / 1000;
+        if samples.len() > rate * 400 / 1000 + tail {
+            samples.truncate(samples.len() - tail);
         }
-
-        // Kuyruk kırpma: tuş bırakma kliki / nefes kuyruğu, kısa komutlarda
-        // Whisper'ın "yaz" -> "yazdım" tamamlamasını tetikleyebiliyor.
-        let samples = self.samples.lock().clone();
-        let sr = *self.actual_sample_rate.lock() as usize;
-        let tail = sr * 120 / 1000; // son 120 ms'yi at
-        let min_keep = sr * 400 / 1000; // en az 400 ms ses kalsın
-        if samples.len() > min_keep + tail {
-            samples[..samples.len() - tail].to_vec()
-        } else {
-            samples
-        }
-    }
-
-    /// Buffer'daki sesleri al ve temizle, ama kayda devam et (segment flush)
-    pub fn set_noise_tolerance(&self, val: f32) {
-        *self.noise_tolerance.lock() = val;
+        samples
     }
 
     pub fn drain_samples(&self) -> Vec<i16> {
-        let mut samples = self.samples.lock();
-        let drained = samples.clone();
-        samples.clear();
-        drained
+        self.buffer.lock().drain()
     }
 
     pub fn samples_len(&self) -> usize {
-        self.samples.lock().len()
+        self.buffer.lock().samples.len()
     }
 
-    pub fn is_recording(&self) -> bool {
-        *self.state.lock() == RecordingState::Recording
-    }
-
-    /// Son ses aktivitesinden bu yana geçen süre (saniye)
     pub fn seconds_since_voice(&self) -> f64 {
-        self.last_voice_activity.lock().elapsed().as_secs_f64()
+        self.buffer.lock().last_voice.elapsed().as_secs_f64()
     }
 
-    /// Mevcut kayıt boyunca algılanan gerçek ses aktivitesi sayacı.
     pub fn voice_activity_count(&self) -> u64 {
-        self.voice_activity_count.load(Ordering::Relaxed)
+        self.buffer.lock().voice_activity_count
+    }
+
+    pub fn is_silent(samples: &[i16]) -> bool {
+        if samples.is_empty() {
+            return true;
+        }
+        let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        let energy = samples.iter().map(|&s| (s as f64).powi(2)).sum::<f64>();
+        peak < 400 && (energy / samples.len() as f64).sqrt() < 200.0
     }
 
     /// PCM örneklerini WAV bytes'a çevir (16kHz mono çıktı)
@@ -331,12 +197,9 @@ impl AudioEngine {
             let ratio = target_rate as f64 / source_rate as f64;
             let chunk_size = 1024;
             let mut resampler = rubato::SincFixedIn::<f32>::new(
-                ratio,
-                1.0,
-                params,
-                chunk_size,
-                1, // 1 channel
-            ).map_err(|e| format!("Resampler başlatılamadı: {:?}", e))?;
+                ratio, 1.0, params, chunk_size, 1, // 1 channel
+            )
+            .map_err(|e| format!("Resampler başlatılamadı: {:?}", e))?;
 
             let output_delay = resampler.output_delay();
             let input_delay = (output_delay as f64 / ratio) as usize;
@@ -357,7 +220,8 @@ impl AudioEngine {
             let mut pos = 0;
             while pos < padded_samples.len() {
                 input_buffer[0].copy_from_slice(&padded_samples[pos..pos + chunk_size]);
-                let processed = resampler.process(&input_buffer, None)
+                let processed = resampler
+                    .process(&input_buffer, None)
                     .map_err(|e| format!("Resampling hatası: {:?}", e))?;
                 output_samples.extend_from_slice(&processed[0]);
                 pos += chunk_size;
@@ -382,10 +246,6 @@ impl AudioEngine {
                 }
             }
 
-            println!(
-                "🔄 Downsample (rubato): {}Hz → {}Hz ({} → {} samples, delay compensated)",
-                source_rate, target_rate, samples.len(), final_resampled.len()
-            );
             final_resampled
         } else {
             samples.to_vec()
@@ -403,13 +263,49 @@ impl AudioEngine {
             .map_err(|e| format!("WAV yazıcı oluşturulamadı: {}", e))?;
 
         for &sample in &final_samples {
-            writer.write_sample(sample)
+            writer
+                .write_sample(sample)
                 .map_err(|e| format!("Örnek yazılamadı: {}", e))?;
         }
 
-        writer.finalize()
+        writer
+            .finalize()
             .map_err(|e| format!("WAV sonlandırılamadı: {}", e))?;
 
         Ok(cursor.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rms_peak_and_full_scale_negative_samples() {
+        assert!(AudioEngine::is_silent(&[]));
+        assert!(AudioEngine::is_silent(&[199; 400]));
+        assert!(!AudioEngine::is_silent(&[200; 400]));
+        assert!(!AudioEngine::is_silent(&[0, 0, 0, 0, -400]));
+        assert!(!AudioEngine::is_silent(&[i16::MIN]));
+    }
+
+    #[test]
+    fn vad_sees_complete_frames_across_callbacks_at_device_rates() {
+        for rate in [8_000, 16_000, 32_000, 44_100, 48_000] {
+            let mut buffer = InputBuffer::new(rate);
+            buffer.push(std::iter::repeat_n(0, rate as usize));
+            assert_eq!(buffer.voice_activity_count, 0);
+            let samples = (0..rate / 2)
+                .map(|i| (12000.0 * (i as f32 * 1500.0 / rate as f32).sin()) as i16)
+                .collect::<Vec<_>>();
+            for chunk in samples.chunks(173) {
+                buffer.push(chunk.iter().copied());
+            }
+            assert!(buffer.voice_activity_count > 0, "{rate}");
+            let full = buffer.drain();
+            assert_eq!(&full[rate as usize..], &samples);
+            assert!(buffer.pending.is_empty());
+            assert!(buffer.drain().is_empty());
+        }
     }
 }

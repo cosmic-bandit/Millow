@@ -152,10 +152,7 @@ pub fn flush_segment(state: Arc<AppState>) {
     }
     
     // Ses seviyesi kontrolü — sessiz segmentleri atla (API hallucination önleme)
-    let rms: f64 = (samples.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / samples.len() as f64).sqrt();
-    let peak = samples.iter().map(|s| s.abs() as u16).max().unwrap_or(0);
-    if rms < 200.0 && peak < 400 {
-        println!("⏭️  Segment çok sessiz (rms={:.0}, peak={}), atlanıyor", rms, peak);
+    if AudioEngine::is_silent(&samples) {
         return;
     }
     
@@ -253,7 +250,7 @@ fn start_watchdog(state: Arc<AppState>) {
         let stop_threshold = cfg.auto_stop_duration as f64;
         let mut had_voice = false;
         let mut segment_flushed = false;
-        let mut observed_voice_count = state.audio_engine.lock().voice_activity_count();
+        let mut observed_voice_count = 0;
         
         loop {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -329,10 +326,7 @@ pub fn toggle_recording(state: Arc<AppState>) {
         }
 
         // Sessizlik/gürültü kontrolü (API'ye boş gitmesini önle)
-        let rms: f64 = (samples.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / samples.len() as f64).sqrt();
-        let peak = samples.iter().map(|s| s.abs() as u16).max().unwrap_or(0);
-        if rms < 200.0 && peak < 400 {
-            println!("⏭️ Kayıt çok sessiz (rms={:.0}, peak={}), transkripsiyon iptal edildi", rms, peak);
+        if AudioEngine::is_silent(&samples) {
             return;
         }
 
@@ -493,9 +487,7 @@ fn finish_recording(state: Arc<AppState>) -> Result<serde_json::Value, String> {
         if samples.is_empty() {
             return Err("Ses kaydı boş".into());
         }
-        let rms: f64 = (samples.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / samples.len() as f64).sqrt();
-        let peak = samples.iter().map(|s| s.abs() as u16).max().unwrap_or(0);
-        if rms < 200.0 && peak < 400 {
+        if AudioEngine::is_silent(&samples) {
             (Vec::new(), true)
         } else {
             let actual_rate = audio.get_actual_sample_rate();
