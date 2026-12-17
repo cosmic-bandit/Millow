@@ -64,6 +64,22 @@ pub struct AppState {
     last_record_start: Mutex<std::time::Instant>,
     /// Oturum Bağlamı (son transkript edilen metin)
     last_transcription: Mutex<Option<String>>,
+    last_scroll: Mutex<Option<voice_control::LastScroll>>,
+}
+
+impl AppState {
+    fn execute_command(&self, result: &TranscribeResult) -> Result<String, String> {
+        let action = result
+            .action
+            .as_deref()
+            .ok_or("Komut eylemi belirlenemedi")?;
+        if result.local && !self.config.lock().voice_control {
+            return Err("Sesli kontrol kapalı".into());
+        }
+        let message = commander::execute_command(action, result.params.as_deref())?;
+        *self.last_scroll.lock() = voice_control::LastScroll::after_success(action);
+        Ok(message)
+    }
 }
 
 /// P6: macOS'ta aktif uygulamanın adını al
@@ -86,7 +102,7 @@ fn get_active_app() -> Option<String> {
 }
 
 /// Config'den TranscribeContext oluştur
-fn build_context(config: &MillowConfig, last_transcription: Option<String>) -> TranscribeContext {
+fn build_context(config: &MillowConfig, state: &AppState) -> TranscribeContext {
     TranscribeContext {
         ai_editing: config.ai_editing,
         editing_mode: config.editing_mode.clone(),
@@ -97,7 +113,8 @@ fn build_context(config: &MillowConfig, last_transcription: Option<String>) -> T
         writing_style: config.writing_style.clone(),
         active_app: get_active_app(),
         whisper_mode: config.whisper_mode,
-        last_transcription,
+        last_transcription: state.last_transcription.lock().clone(),
+        previous_scroll: state.last_scroll.lock().take(),
     }
 }
 
@@ -160,8 +177,7 @@ pub fn flush_segment(state: Arc<AppState>) {
     
     let mode = configured_transcribe_mode(&state.current_mode.lock(), &config);
     
-    let last_trans = state.last_transcription.lock().clone();
-    let ctx = build_context(&config, last_trans);
+    let ctx = build_context(&config, &state);
     let transcriber = Arc::new(GeminiTranscriber::new(&config.model));
     
     let state_proc = Arc::clone(&state);
@@ -173,8 +189,8 @@ pub fn flush_segment(state: Arc<AppState>) {
                 if result.result_type == "command" {
                     if is_unknown_command(&result) {
                         notify("Komut anlaşılamadı", &result.text);
-                    } else if let Some(ref action) = result.action {
-                        match commander::execute_command(action, result.params.as_deref()) {
+                    } else {
+                        match state_proc.execute_command(&result) {
                             Ok(message) => notify("Komut çalıştırıldı", &message),
                             Err(error) => notify("Komut hatası", &error),
                         }
@@ -341,8 +357,7 @@ pub fn toggle_recording(state: Arc<AppState>) {
         let mode = configured_transcribe_mode(&state.current_mode.lock(), &config);
 
         // P1-P7: Bağlam oluştur
-        let last_trans = state.last_transcription.lock().clone();
-        let ctx = build_context(&config, last_trans);
+        let ctx = build_context(&config, &state);
 
         let transcriber = Arc::new(GeminiTranscriber::new(&config.model));
 
@@ -381,7 +396,7 @@ pub fn toggle_recording(state: Arc<AppState>) {
                             if is_unknown_command(&result) {
                                 notify("Komut anlaşılamadı", &result.text);
                             } else if let Some(ref action) = result.action {
-                                match commander::execute_command(action, result.params.as_deref()) {
+                                match state_proc.execute_command(&result) {
                                     Ok(msg) => {
                                         println!("✅ Komut: {} → {}", action, msg);
                                         notify("Komut çalıştırıldı", &msg);
@@ -462,6 +477,14 @@ fn start_recording(state: tauri::State<'_, Arc<AppState>>) -> Result<String, Str
 async fn stop_and_transcribe(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<serde_json::Value, String> {
+    // reqwest::blocking ve macOS komutları Tauri'nin async iş parçacığında çalışamaz.
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || finish_recording(state))
+        .await
+        .map_err(|error| format!("Kayıt işlenemedi: {error}"))?
+}
+
+fn finish_recording(state: Arc<AppState>) -> Result<serde_json::Value, String> {
     *state.is_recording.lock() = false;
 
     let (wav_bytes, is_silent) = {
@@ -493,17 +516,12 @@ async fn stop_and_transcribe(
     let config = state.config.lock().clone();
     let transcriber = GeminiTranscriber::new(&config.model);
     let mode = configured_transcribe_mode(&state.current_mode.lock(), &config);
-    let last_trans = state.last_transcription.lock().clone();
-    let ctx = build_context(&config, last_trans);
+    let ctx = build_context(&config, &state);
     let result = transcriber.transcribe(&wav_bytes, &mode, &ctx)?;
     if is_unknown_command(&result) {
         println!("ℹ️ Komut anlaşılamadı: {}", result.text);
     } else if result.result_type == "command" {
-        let action = result
-            .action
-            .as_deref()
-            .ok_or("Komut eylemi belirlenemedi")?;
-        commander::execute_command(action, result.params.as_deref())?;
+        state.execute_command(&result)?;
     } else if !result.text.is_empty() {
         *state.last_transcription.lock() = Some(result.text.clone());
     }
@@ -523,6 +541,9 @@ fn get_config(state: tauri::State<'_, Arc<AppState>>) -> MillowConfig {
 #[tauri::command]
 fn save_config(state: tauri::State<'_, Arc<AppState>>, new_config: MillowConfig) {
     let mut config = state.config.lock();
+    if !new_config.voice_control {
+        *state.last_scroll.lock() = None;
+    }
     *config = new_config.clone();
     new_config.save();
 }
@@ -726,6 +747,7 @@ pub fn run() {
         window_visible: std::sync::atomic::AtomicBool::new(false),
         last_record_start: Mutex::new(std::time::Instant::now()),
         last_transcription: Mutex::new(None),
+        last_scroll: Mutex::new(None),
     });
 
     let state_for_manager = app_state.clone();
@@ -1036,6 +1058,7 @@ mod tests {
     #[test]
     fn unknown_commands_are_not_executed_as_errors() {
         assert!(is_unknown_command(&TranscribeResult {
+            local: false,
             result_type: "command".into(),
             text: "bugün hava güzel".into(),
             action: Some("unknown".into()),

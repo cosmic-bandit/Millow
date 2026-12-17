@@ -115,6 +115,34 @@ fn structured_text_generation_config() -> serde_json::Value {
     })
 }
 
+// Yerel fare/pencere eylemlerini Gemini yanıtıyla etkinleştirme.
+const GEMINI_ACTIONS: &[&str] = &[
+    "open_app",
+    "screenshot",
+    "volume_up",
+    "volume_down",
+    "mute",
+    "brightness_up",
+    "brightness_down",
+    "dark_mode",
+    "lock_screen",
+    "wifi_toggle",
+    "bluetooth_toggle",
+    "play_pause",
+    "next_track",
+    "prev_track",
+    "new_tab",
+    "close_tab",
+    "open_url",
+    "select_all",
+    "copy",
+    "paste",
+    "undo",
+    "save",
+    "set_timer",
+    "unknown",
+];
+
 fn command_generation_config() -> serde_json::Value {
     serde_json::json!({
         "thinkingConfig": {
@@ -128,13 +156,7 @@ fn command_generation_config() -> serde_json::Value {
                 "text": { "type": "string" },
                 "action": {
                     "type": "string",
-                    "enum": [
-                        "open_app", "screenshot", "volume_up", "volume_down", "mute",
-                        "brightness_up", "brightness_down", "dark_mode", "lock_screen",
-                        "wifi_toggle", "bluetooth_toggle", "play_pause", "next_track",
-                        "prev_track", "new_tab", "close_tab", "open_url", "select_all",
-                        "copy", "paste", "undo", "save", "set_timer", "unknown"
-                    ]
+                    "enum": GEMINI_ACTIONS
                 },
                 "params": { "type": "string" }
             },
@@ -188,6 +210,11 @@ fn parse_command_response(text: &str) -> Result<TranscribeResult, String> {
     result.action = result
         .action
         .and_then(|action| (!action.trim().is_empty()).then(|| action.trim().to_string()));
+    if let Some(action) = result.action.as_deref() {
+        if !GEMINI_ACTIONS.contains(&action) {
+            return Err("Gemini izin verilmeyen bir komut döndürdü".into());
+        }
+    }
     result.params = result
         .params
         .and_then(|params| (!params.trim().is_empty()).then(|| params.trim().to_string()));
@@ -324,6 +351,9 @@ pub enum TranscribeMode {
 /// Transkripsiyon sonucu
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscribeResult {
+    /// Yalnızca yerel eşleştirici işaretleyebilir.
+    #[serde(skip)]
+    pub local: bool,
     pub result_type: String,
     pub text: String,
     pub action: Option<String>,
@@ -362,6 +392,7 @@ pub struct TranscribeContext {
     pub editing_mode: String,
     pub format_commands: bool,
     pub voice_control: bool,
+    pub previous_scroll: Option<crate::voice_control::LastScroll>,
     pub hallucination_filters: Vec<String>,
     pub dictionary: Vec<String>,
     pub writing_style: String,
@@ -636,7 +667,7 @@ impl GeminiTranscriber {
             && !raw_text.is_empty()
             && text == raw_text
         {
-            if let Some(command) = crate::voice_control::recognize(&raw_text) {
+            if let Some(command) = crate::voice_control::recognize(&raw_text, ctx.previous_scroll) {
                 return Ok(command);
             }
         }
@@ -701,6 +732,7 @@ impl GeminiTranscriber {
         );
 
         Ok(TranscribeResult {
+            local: false,
             result_type: "dictation".into(),
             text,
             action: None,
@@ -958,6 +990,7 @@ impl GeminiTranscriber {
         }
 
         Ok(TranscribeResult {
+            local: false,
             result_type: "dictation".into(),
             text,
             action: None,
@@ -1029,9 +1062,14 @@ mod tests {
     fn disabled_control_and_translation_always_keep_dictation() {
         let input = r#"{"text":"Sesi artır."}"#;
         let mut ctx = TranscribeContext::default();
-        assert_eq!(groq_result(input, TranscribeMode::Dictation, &ctx).result_type, "dictation");
+        assert_eq!(
+            groq_result(input, TranscribeMode::Dictation, &ctx).result_type,
+            "dictation"
+        );
         ctx.voice_control = true;
-        let translate = TranscribeMode::Translate { target_lang: "en".into() };
+        let translate = TranscribeMode::Translate {
+            target_lang: "en".into(),
+        };
         assert_eq!(groq_result(input, translate, &ctx).result_type, "dictation");
     }
 
@@ -1092,13 +1130,17 @@ mod tests {
         assert_eq!(config["responseSchema"]["required"][0], "text");
         assert_eq!(config["thinkingConfig"]["thinkingLevel"], "low");
         assert!(config.get("responseFormat").is_none());
-        assert!(config["responseSchema"].get("additionalProperties").is_none());
+        assert!(config["responseSchema"]
+            .get("additionalProperties")
+            .is_none());
 
         let command = command_generation_config();
         assert_eq!(command["responseMimeType"], "application/json");
         assert_eq!(command["responseSchema"]["required"][0], "result_type");
         assert!(command.get("responseFormat").is_none());
-        assert!(command["responseSchema"].get("additionalProperties").is_none());
+        assert!(command["responseSchema"]
+            .get("additionalProperties")
+            .is_none());
     }
 
     #[test]
@@ -1162,6 +1204,16 @@ mod tests {
         assert!(transcriber
             .build_refinement_prompt("test", &context)
             .contains("daha akıcı, net ve okunabilir"));
+    }
+
+    #[test]
+    fn gemini_cannot_trigger_local_only_controls() {
+        for action in ["click", "scroll_up", "quit_app", "press_label"] {
+            let forged = serde_json::json!({
+                "local": true, "result_type": "command", "action": action, "text": "test"
+            });
+            assert!(parse_command_response(&forged.to_string()).is_err());
+        }
     }
 
     #[test]

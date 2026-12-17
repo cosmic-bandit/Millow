@@ -1,11 +1,17 @@
 // Millow — Sesli Komut Yöneticisi
-// Gemini'den gelen komutları macOS'ta çalıştırır
+// Yerel eşleştiriciden ve Gemini'den gelen komutları macOS'ta çalıştırır
+
+mod mouse;
 
 use std::process::Command;
 
 /// Komut çalıştır ve sonucu döndür
 pub fn execute_command(action: &str, params: Option<&str>) -> Result<String, String> {
     match action {
+        "click" | "double_click" | "right_click" | "scroll_up" | "scroll_down" => {
+            mouse::execute(action)
+        }
+
         // ── Uygulama Yönetimi ──
         "open_app" => {
             let app_name = params.unwrap_or("Finder");

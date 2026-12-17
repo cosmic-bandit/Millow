@@ -45,7 +45,7 @@ parking_lot = "0.12"
 # Düşük seviyeli klavye dinleme (Fn tuşu için)
 core-foundation = "0.10"
 # macOS CGEvent ile tuş simülasyonu
-core-graphics = "0.24"
+core-graphics = { version = "0.24", features = ["highsierra"] }
 
 # macOS Dock gizleme (NSApplication activation policy)
 cocoa = "0.26"
