@@ -270,7 +270,17 @@ impl AudioEngine {
             println!("🛑 Audio stream durduruldu");
         }
 
-        self.samples.lock().clone()
+        // Kuyruk kırpma: tuş bırakma kliki / nefes kuyruğu, kısa komutlarda
+        // Whisper'ın "yaz" -> "yazdım" tamamlamasını tetikleyebiliyor.
+        let samples = self.samples.lock().clone();
+        let sr = *self.actual_sample_rate.lock() as usize;
+        let tail = sr * 120 / 1000; // son 120 ms'yi at
+        let min_keep = sr * 400 / 1000; // en az 400 ms ses kalsın
+        if samples.len() > min_keep + tail {
+            samples[..samples.len() - tail].to_vec()
+        } else {
+            samples
+        }
     }
 
     /// Buffer'daki sesleri al ve temizle, ama kayda devam et (segment flush)
