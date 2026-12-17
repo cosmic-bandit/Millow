@@ -33,6 +33,30 @@ struct GroqSegment {
     no_speech_prob: f32,
 }
 
+impl GroqResponse {
+    /// Filtreleme sonrasında bir cümlenin ortası komut başlangıcı olamaz.
+    /// true, dolu hiçbir parça elenmediğini belirtir.
+    fn into_transcript(self) -> (String, bool) {
+        let Some(segments) = self.segments else {
+            return (self.text.unwrap_or_default().trim().to_owned(), true);
+        };
+        let mut complete = true;
+        let mut kept = Vec::new();
+        for segment in &segments {
+            if segment.no_speech_prob > 0.5 {
+                complete &= segment.text.trim().is_empty();
+            } else {
+                kept.push(segment.text.trim());
+            }
+        }
+        let joined = kept.join(" ").trim().to_owned();
+        if let Some(full) = self.text {
+            complete &= full.split_whitespace().eq(joined.split_whitespace());
+        }
+        (joined, complete)
+    }
+}
+
 // ── Gemini API formatları (fallback) ──
 #[derive(Serialize)]
 struct GeminiRequest {
@@ -544,7 +568,18 @@ impl GeminiTranscriber {
         groq_key: &str,
     ) -> Result<TranscribeResult, String> {
         let total_started = std::time::Instant::now();
+        let response = self.request_groq(wav_bytes, mode, &ctx.dictionary, groq_key)?;
+        self.process_groq_response(response, mode, ctx, total_started)
+    }
 
+    /// Yalnızca ASR. Ham ses veya yanıt metni günlük ve hatalara taşınmaz.
+    fn request_groq(
+        &self,
+        wav_bytes: &[u8],
+        mode: &TranscribeMode,
+        dictionary: &[String],
+        groq_key: &str,
+    ) -> Result<GroqResponse, String> {
         // Çeviri modunda Groq translate endpoint kullan
         let (url, lang) = match mode {
             TranscribeMode::Translate { .. } => (
@@ -569,7 +604,7 @@ impl GeminiTranscriber {
                     .map_err(|e| format!("MIME hatası: {}", e))?,
             );
 
-        let prompt_hint = dictionary_prompt(&ctx.dictionary);
+        let prompt_hint = dictionary_prompt(dictionary);
         if let Some(l) = lang {
             form = form.text("language", l.to_string());
             form = form.text(
@@ -593,15 +628,10 @@ impl GeminiTranscriber {
 
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().unwrap_or_default();
-            return Err(format!("Groq hatası ({}): {}", status, body));
+            return Err(format!("Groq hatası ({status})"));
         }
 
-        let groq_resp: GroqResponse = response
-            .json()
-            .map_err(|e| format!("Groq JSON hatası: {}", e))?;
-
-        self.process_groq_response(groq_resp, mode, ctx, total_started)
+        response.json().map_err(|_| "Groq yanıtı okunamadı".into())
     }
 
     fn process_groq_response(
@@ -611,53 +641,27 @@ impl GeminiTranscriber {
         ctx: &TranscribeContext,
         total_started: std::time::Instant,
     ) -> Result<TranscribeResult, String> {
-        // Bir kısmı elenmiş cümle tek başına komut gibi görünebilir.
-        let mut complete = true;
-        // Segment bazlı no_speech_prob filtrelemesi
-        let raw_text = if let Some(ref segments) = groq_resp.segments {
-            let mut filtered_segments = Vec::new();
-            for seg in segments {
-                if seg.no_speech_prob > 0.5 {
-                    complete &= seg.text.trim().is_empty();
-                    println!(
-                        "🚫 Segment no_speech_prob={:.2} filtrelendi: [{}]",
-                        seg.no_speech_prob,
-                        seg.text.trim()
-                    );
-                    continue;
-                }
-                filtered_segments.push(seg.text.trim());
-            }
-            if filtered_segments.is_empty() {
-                String::new()
-            } else {
-                filtered_segments.join(" ").trim().to_string()
-            }
-        } else {
-            groq_resp.text.unwrap_or_default().trim().to_string()
-        };
+        let (raw_text, complete) = groq_resp.into_transcript();
+        self.process_groq_text(raw_text, complete, mode, ctx, total_started)
+    }
 
-        // Whisper hallucination filtresi — config'den oku
-        let hallucinations = &ctx.hallucination_filters;
-        // Tam eşleşme → tamamen boşalt
-        let mut text = if hallucinations.contains(&raw_text) || raw_text.len() < 3 {
-            println!("🚫 Whisper hallucination filtrelendi: [{}]", raw_text);
-            String::new()
+    fn process_groq_text(
+        &self,
+        raw_text: String,
+        complete: bool,
+        mode: &TranscribeMode,
+        ctx: &TranscribeContext,
+        total_started: std::time::Instant,
+    ) -> Result<TranscribeResult, String> {
+        let mut text = raw_text.clone();
+        if text.len() < 3 {
+            text.clear();
         } else {
-            // Metnin sonundaki/içindeki hallucination'ları temizle
-            let mut cleaned = raw_text.clone();
-            for h in hallucinations {
-                cleaned = cleaned.replace(h, "");
+            for filter in &ctx.hallucination_filters {
+                text = text.replace(filter, "");
             }
-            cleaned = cleaned.trim().to_string();
-            if cleaned != raw_text {
-                println!(
-                    "🧹 Hallucination temizlendi: [{}] → [{}]",
-                    raw_text, cleaned
-                );
-            }
-            cleaned
-        };
+            text = text.trim().to_owned();
+        }
 
         // Sözlük, biçimlendirme ve Gemini çıktılarından komut türetme.
         // Çeviride gelen metin kullanıcının özgün sözü değil, çevirisidir.
@@ -725,12 +729,6 @@ impl GeminiTranscriber {
             refinement_ms,
             total_ms
         );
-        println!(
-            "⚡ Groq Whisper + Gemini: {:.1}s → \"{}...\"",
-            total_ms as f64 / 1000.0,
-            &text.chars().take(60).collect::<String>()
-        );
-
         Ok(TranscribeResult {
             local: false,
             result_type: "dictation".into(),
@@ -1084,6 +1082,7 @@ mod tests {
         for input in [
             r#"{"text":"örnek"}"#,
             r#"{"text":"sesi artır dedi"}"#,
+            r#"{"text":"önce sesi artır","segments":[{"text":"sesi artır","no_speech_prob":0.1}]}"#,
             r#"{"segments":[{"text":"sesi artır","no_speech_prob":0.1},{"text":"dedim","no_speech_prob":0.7}]}"#,
         ] {
             let result = groq_result(input, TranscribeMode::Dictation, &ctx);
