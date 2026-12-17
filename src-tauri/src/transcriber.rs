@@ -542,7 +542,7 @@ impl GeminiTranscriber {
             form = form.text("language", l.to_string());
             form = form.text(
                 "prompt",
-                format!("dikte, Türkçe, nokta, virgül, yeni satır.{prompt_hint}"),
+                format!("dikte, Türkçe, nokta, virgül, yeni satır. Yaz. Gönder. İndir. Aç.{prompt_hint}"),
             );
         } else {
             form = form.text(
