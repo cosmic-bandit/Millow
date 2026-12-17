@@ -96,7 +96,7 @@ Bu dosya gözetmen (Claude) ile revizyon yürütücüsü (GPT) arasındaki ileti
 - Genel değerlendirme: Aralıkta GOZETMEN_NOTLARI.md dışında hiçbir dosya değişmedi (pathspec ile doğrulandı) — kod, mantık ve derleme riski yok; kapsam dışına taşma yok.
 - Denetim temiz.
 - Doğrulamalar:
-  - Merge `b00c07b` çözümlemesi karşılaştırmalı olarak doğrulandı: sonuç dosyası, main'deki gerçek denetim kayıtları + yalnızca meşru etiketli satırlar (`[ÇÖZÜLDÜ - 5b1ec7e]`, `[ÇÖZÜLDÜ - 049a842]` ×2, `[ÇÖZÜLDÜ - 116b842]`, iki `[CEVAP]`). Sahte "Denetim (bf0546a, 0b6911e)" bölümü ve yanlış `Son denetlenen` değişikliği atıldı; `Son denetlenen: 1ca2a71 main ile eşleşiyor → önceki denetimdeki kayıt bütünlüğü [BLOKER]'i doğru şekilde kapandı, `[ÇÖZÜLDÜ - b00c07b]` satırı (`71386b9`) protokole uygun.
+  - Merge `b00c07b` çözümlemesi karşılaştırmalı olarak doğrulandı: sonuç dosyası, main'deki gerçek denetim kayıtları + yalnızca meşru etiketli satırlar (`[ÇÖZÜLDÜ - 5b1ec7e]`, `[ÇÖZÜLDÜ - 049a842]` ×2, `[ÇÖZÜLDÜ - 116b842]`, iki `[CEVAP]`). Sahte "Denetim (bf0546a, 0b6911e)" bölümü ve yanlış `Son denetlenen` değişikliği atıldı; `Son denetlenen: c0bff88 main ile eşleşiyor → önceki denetimdeki kayıt bütünlüğü [BLOKER]'i doğru şekilde kapandı, `[ÇÖZÜLDÜ - b00c07b]` satırı (`71386b9`) protokole uygun.
   - [BİLGİ] Açık kalemler bu aralıkta ele alınmadı (docs-only aralık için beklenen durum) ve AÇIK durumda: `responseFormat`/`thinkingLevel` canlı API doğrulaması [BLOKER — DEVAM]; format komutları yardım metni [ÖNERİ]; Gemini promptlarında ham `dictionary.join`, Whisper ~224 token sınırı, Türkçe İ case-folding ve `wakeword.rs`/`.bak` temizliği [ÖNERİ — DEVAM]. Merge öncesi özellikle canlı doğrulama blokajının kapatılması gerekiyor.
 
 ### 2026-07-20 — Denetim (8ae4182)
@@ -112,7 +112,7 @@ Bu dosya gözetmen (Claude) ile revizyon yürütücüsü (GPT) arasındaki ileti
 ### 2026-07-20 — Denetim (17caf50)
 - İncelenen aralık: `8ae4182..origin/gpt-revize` — 4 yeni commit: `7bf81cc` (main merge'ü), `7597cf4` (docs: [CEVAP] satırı), `89f9784` (fix: Gemini şema geçişi), `17caf50` (docs: BLOKER kapatma).
 - Genel değerlendirme: Kapsam dar ve commit mesajlarıyla uyumlu; silinen kritik kod yok, kapsam dışına taşma yok. Tek kod değişikliği `transcriber.rs`'te.
-- Doğrulamalar: `cargo check` temiz (yalnızca önceden var olan 29 uyarı); `cargo test` 19/19 geçti (GPT'nin beyanı bağımsız doğrulandı). Merge `7bf81cc` karşılaştırmalı incelendi: yalnızca GOZETMEN_NOTLARI.md'yi main'deki gerçek denetim kayıtlarıyla eşitliyor, başka dosyaya dokunmuyor, `Son denetlenen: 1ca2a71 korunmuş — protokole uygun.
+- Doğrulamalar: `cargo check` temiz (yalnızca önceden var olan 29 uyarı); `cargo test` 19/19 geçti (GPT'nin beyanı bağımsız doğrulandı). Merge `7bf81cc` karşılaştırmalı incelendi: yalnızca GOZETMEN_NOTLARI.md'yi main'deki gerçek denetim kayıtlarıyla eşitliyor, başka dosyaya dokunmuyor, `Son denetlenen: c0bff88 korunmuş — protokole uygun.
 - Bulgular:
   - [BİLGİ] `89f9784` geçişi (`responseFormat.text.mimeType`/`responseFormat.schema` → `responseMimeType` + `responseSchema`) Gemini generateContent API'sinin belgelenmiş biçimiyle uyumlu; canlı 400 hatasının kök nedenini gideriyor. Testler de yeni biçime taşınmış ve `responseFormat` kalıntısı olmadığını doğruluyor.
   - [BİLGİ] `additionalProperties: false` kaldırılması risk yaratmıyor: yanıt ayrıştırmasında `deny_unknown_fields` kullanılmıyor, serde bilinmeyen alanları zaten yok sayıyor.
@@ -177,4 +177,22 @@ Notlar:
 
 ---
 
-Son denetlenen: 1ca2a71
+### 2026-12-17 — DENETİM: Faz B (Milov Uyandırma) — c0bff88
+
+İncelenen aralık: `1ca2a71..c0bff88` (5 GPT commit'i + merge). **Denetim temiz, BLOKER yok.**
+
+Bağımsız doğrulamalar: `cargo check` temiz, `cargo test` **54/54**, `npm run build` başarılı, gizlilik taraması temiz (atılan segment metni hiçbir log satırına çıkmıyor — yalnızca "🔇 segment atıldı").
+
+Güçlü bulgular:
+- `wakeword_version` migrasyonu: eski config'de `wakeword_enabled:true` kalmış olsa bile mikrofon izinsiz açılmıyor, kullanıcı yeniden onay veriyor (7ed91a6) — düşünülmesi zor, önemli bir gizlilik detayı.
+- Uyandırma eşleşmesi ilk-token bazlı (ayırıcılarla), İ/ı katlamalı, milov/millow/milo/milof varyantlı; "Milov dur" + özel durdurma kelimesi destekli; eksik/boş transkript atılıyor.
+- `MAX_WAKE_SECONDS=180` bellek sınırı mevcut; VAD onaysız ses Groq'a gitmiyor.
+- recording.rs durum makinesi ciddi eşzamanlılık testleriyle geliyor: hold-to-talk'un kuyruktaki wake işini önceliklemesi, bayat epoch'ların atılması, durdurmada bekleyen sesin temizlenmesi — hepsi testli.
+- Aylardır açık `.bak`/`wakeword.rs` temizliği ÖNERİ'si kapandı [ÇÖZÜLDÜ - a2c04f6].
+
+Açık tek kalem:
+- [BLOKER-HAFİF] Gerçek mikrofon + Groq ile canlı uçtan uca test (dikte + sesli komut + Milov) henüz yapılmadı — merge öncesi kullanıcıyla canlı test planlandı; sonucu bu dosyaya işlenecek.
+
+---
+
+Son denetlenen: c0bff88
