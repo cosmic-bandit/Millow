@@ -74,6 +74,14 @@ fn target_names(phrase: &str, suffixes: &[&str]) -> Vec<String> {
 }
 
 pub fn recognize(text: &str, previous_scroll: Option<LastScroll>) -> Option<TranscribeResult> {
+    recognize_with(text, previous_scroll, crate::commander::labels::resolve)
+}
+
+fn recognize_with(
+    text: &str,
+    previous_scroll: Option<LastScroll>,
+    resolve_label: impl Fn(&[String], bool) -> Option<String>,
+) -> Option<TranscribeResult> {
     let normalized = normalize(text);
     let mut params = None;
     let action = match lowercase(&normalized).as_str() {
@@ -106,10 +114,15 @@ pub fn recognize(text: &str, previous_scroll: Option<LastScroll>) -> Option<Tran
             let (action, suffixes) = match lowercase(verb).as_str() {
                 "aç" => ("open_app", ACCUSATIVE),
                 "geç" => ("switch_app", DATIVE),
+                "tıkla" | "bas" => ("press_label", DATIVE),
                 _ => return None,
             };
             let names = target_names(phrase, suffixes);
-            params = Some(crate::commander::resolve_app(&names)?);
+            params = Some(if action == "press_label" {
+                resolve_label(&names, phrase.contains('\''))?
+            } else {
+                crate::commander::resolve_app(&names)?
+            });
             action
         }
     };
@@ -125,6 +138,12 @@ pub fn recognize(text: &str, previous_scroll: Option<LastScroll>) -> Option<Tran
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn without_ui(text: &str) -> Option<TranscribeResult> {
+        recognize_with(text, None, |names, explicit| {
+            crate::commander::labels::resolve_with(names, explicit, |_| false)
+        })
+    }
 
     #[test]
     fn routes_complete_system_commands_to_existing_actions() {
@@ -197,6 +216,35 @@ mod tests {
     }
 
     #[test]
+    fn labels_require_a_dative_ending_and_complete_name() {
+        for (text, name) in [
+            ("Tamam'a tıkla.", "Tamam"),
+            ("İptal’e bas!", "İptal"),
+            ("Kaydet'e bas", "Kaydet"),
+            ("Farklı Kaydet'e tıkla", "Farklı Kaydet"),
+            ("OK'ye bas", "OK"),
+            ("Save As'e tıkla", "Save As"),
+            ("Tamama bas", "Tamam"),
+            ("Seçenekler'e bas", "Seçenekler"),
+        ] {
+            let command = recognize(text, None).expect(text);
+            assert_eq!(command.action.as_deref(), Some("press_label"));
+            assert_eq!(command.params.as_deref(), Some(name));
+        }
+        for text in [
+            "Kaydet'i tıkla",
+            "Tamam'a bas dedim",
+            "Sil'e bas",
+            "Delete'e tıkla",
+            "Kaydetme'ye bas",
+            "Aç'a bas ve çık",
+            "Kaydet'; hata 'e tıkla",
+        ] {
+            assert!(recognize(text, None).is_none(), "{text}");
+        }
+    }
+
+    #[test]
     fn pointer_commands_require_the_whole_utterance() {
         for (text, action) in [
             ("TIKLA!", "click"),
@@ -210,7 +258,7 @@ mod tests {
                 Some(action)
             );
             for sentence in [format!("Önce {text}"), format!("{text} sonra bekle")] {
-                assert!(recognize(&sentence, None).is_none(), "{sentence}");
+                assert!(without_ui(&sentence).is_none(), "{sentence}");
             }
         }
     }
@@ -253,6 +301,9 @@ mod tests {
             "-a Safari'yi aç",
             "Safari'yi; aç",
             "buraya tıkla",
+            "Şimdi Tamam'a bas",
+            "Önce Kaydet'e tıkla",
+            "Bu metni yaz. Tamam'a tıkla",
             "Biraz daha anlat.",
             "Lütfen sesi kıs",
             "Sesi artır. Devam et.",
@@ -262,7 +313,7 @@ mod tests {
             "tıkla, sağ tıkla",
             "sağ tıkla mı?",
         ] {
-            assert!(recognize(text, None).is_none(), "{text}");
+            assert!(without_ui(text).is_none(), "{text}");
         }
     }
 }

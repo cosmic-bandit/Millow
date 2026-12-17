@@ -443,7 +443,8 @@ function App() {
                 />
               </label>
               <p className="setting-help" id="voice-control-help">
-                Groq ile Dikte ve Komut modlarında çalışır. “Sesi artır” veya “Ekran görüntüsü al” gibi komutları tek başına söyleyin.
+                Dikte veya Komut modunda “Sağ tıkla”, “Safari’yi aç” ya da “Kaydet’e bas” gibi komutları tek başına söyleyin.
+                {" "}Groq kullanılır. Fare ve uygulama kontrolü için Erişilebilirlik ve Otomasyon izinleri gerekir.
               </p>
               <label className="setting-row">
                 <span>Kısayol Tuşu</span>

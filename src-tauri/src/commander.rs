@@ -1,6 +1,7 @@
 // Millow — Sesli Komut Yöneticisi
 // Yerel eşleştiriciden ve Gemini'den gelen komutları macOS'ta çalıştırır
 
+pub(crate) mod labels;
 mod mouse;
 
 use std::process::Command;
@@ -13,6 +14,7 @@ pub fn execute_command(action: &str, params: Option<&str>) -> Result<String, Str
         }
 
         // ── Uygulama Yönetimi ──
+        "press_label" => labels::press(params.ok_or("Etiket eksik")?),
         "open_app" => {
             let app_name = params.ok_or("Uygulama adı eksik")?;
             let output = Command::new("/usr/bin/open")
@@ -291,11 +293,16 @@ fn osascript(language: &str, script: &str, args: &[&str]) -> Result<String, Stri
         .map_err(|e| format!("osascript başlatılamadı: {e}"))?;
     if !output.status.success() {
         let reason = String::from_utf8_lossy(&output.stderr);
-        if ["-1743", "-1719", "-25211", "1002"]
+        if ["-1743", "-25211", "1002"]
             .iter()
             .any(|code| reason.contains(code))
         {
             return Err("Millow'un Erişilebilirlik ve Otomasyon izinlerini kontrol edin".into());
+        }
+        // JXA'nın hata sarmalayıcısını bildirimde gösterme.
+        if let Some((_, message)) = reason.trim().split_once("execution error: ") {
+            let message = message.trim_start_matches("Error: ");
+            return Err(message.trim_end_matches(" (-2700)").to_owned());
         }
         return Err(format!("macOS komutu başarısız: {}", reason.trim()));
     }
@@ -319,6 +326,8 @@ mod tests {
             text
         );
         assert!(run_osascript("error \"Sınama\"").is_err());
-        assert!(osascript("JavaScript", SWITCH_APP, &["MillowNoSuchAppXYZ"]).is_err());
+        let error = osascript("JavaScript", SWITCH_APP, &["MillowNoSuchAppXYZ"]).unwrap_err();
+        assert!(error.contains("Uygulama bulunamadı"), "{error}");
+        assert!(!error.contains("Error: Error:"));
     }
 }
