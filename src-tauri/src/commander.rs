@@ -14,12 +14,38 @@ pub fn execute_command(action: &str, params: Option<&str>) -> Result<String, Str
 
         // ── Uygulama Yönetimi ──
         "open_app" => {
-            let app_name = params.unwrap_or("Finder");
-            Command::new("open")
+            let app_name = params.ok_or("Uygulama adı eksik")?;
+            let output = Command::new("/usr/bin/open")
                 .args(["-a", app_name])
-                .spawn()
-                .map_err(|e| format!("{} açılamadı: {}", app_name, e))?;
-            Ok(format!("{} açıldı", app_name))
+                .output()
+                .map_err(|e| format!("{app_name} açılamadı: {e}"))?;
+            if !output.status.success() {
+                return Err(format!("{app_name} açılamadı"));
+            }
+            Ok(format!("{app_name} açıldı"))
+        }
+        "switch_app" => {
+            let name = params.ok_or("Uygulama adı eksik")?;
+            osascript("JavaScript", SWITCH_APP, &[name])?;
+            Ok(format!("{name} öne getirildi"))
+        }
+        "quit_app" => {
+            run_osascript(
+                r#"tell application "System Events" to keystroke "q" using command down"#,
+            )?;
+            Ok("Öndeki uygulamaya kapatma isteği gönderildi".into())
+        }
+        "minimize_window" => {
+            run_osascript(
+                r#"tell application "System Events" to keystroke "m" using command down"#,
+            )?;
+            Ok("Pencere küçültme isteği gönderildi".into())
+        }
+        "fullscreen" => {
+            run_osascript(
+                r#"tell application "System Events" to keystroke "f" using {control down, command down}"#,
+            )?;
+            Ok("Tam ekran isteği gönderildi".into())
         }
 
         // ── Ekran Görüntüsü ──
@@ -129,11 +155,15 @@ pub fn execute_command(action: &str, params: Option<&str>) -> Result<String, Str
             )?;
             Ok("Yeni sekme açıldı".into())
         }
-        "close_tab" => {
+        "close_tab" | "close_window" => {
             run_osascript(
                 r#"tell application "System Events" to keystroke "w" using command down"#,
             )?;
-            Ok("Sekme kapatıldı".into())
+            Ok(if action == "close_window" {
+                "Pencereye kapatma isteği gönderildi".into()
+            } else {
+                "Sekme kapatıldı".into()
+            })
         }
         "open_url" => {
             let url = params.unwrap_or("https://google.com");
@@ -200,11 +230,95 @@ pub fn execute_command(action: &str, params: Option<&str>) -> Result<String, Str
     }
 }
 
-/// AppleScript çalıştır
+// Yalnızca yüklenmiş bir uygulamanın tam adı eşleşiyorsa komut yap.
+// "Şimdi Safari'yi aç" gibi metinlerde son sözcükle tekrar deneme.
+pub fn resolve_app(names: &[String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let candidates: Vec<&str> = names
+        .iter()
+        .map(
+            |name| match name.replace('İ', "i").to_lowercase().as_str() {
+                "chrome" => "Google Chrome",
+                "notlar" => "Notes",
+                "mesajlar" => "Messages",
+                "takvim" => "Calendar",
+                "müzik" => "Music",
+                "sistem ayarları" => "System Settings",
+                "metin düzenleyici" => "TextEdit",
+                "hesap makinesi" => "Calculator",
+                "önizleme" => "Preview",
+                _ => name.as_str(),
+            },
+        )
+        .collect();
+    let result = osascript("JavaScript", RESOLVE_APP, &candidates).ok()?;
+    candidates.contains(&result.as_str()).then_some(result)
+}
+
+const RESOLVE_APP: &str = r#"
+ObjC.import("AppKit")
+function run(names) {
+    const workspace = $.NSWorkspace.sharedWorkspace
+    const found = names.filter(name => !!ObjC.unwrap(workspace.fullPathForApplication(name)))
+    return found.length === 1 ? found[0] : ""
+}"#;
+
+// Ad değişikliği olan süreçleri de paket kimliği ile bul. "Geç" yeni süreç açmaz.
+const SWITCH_APP: &str = r#"
+ObjC.import("AppKit")
+function run(argv) {
+    const path = $.NSWorkspace.sharedWorkspace.fullPathForApplication(argv[0])
+    if (!ObjC.unwrap(path)) throw Error("Uygulama bulunamadı")
+    const bundleID = ObjC.unwrap($.NSBundle.bundleWithPath(path).bundleIdentifier)
+    if (!bundleID) throw Error("Uygulama kimliği bulunamadı")
+    const processes = Application("System Events").applicationProcesses.whose({bundleIdentifier: bundleID})()
+    if (!processes.length) throw Error("Uygulama açık değil")
+    processes[0].frontmost = true
+}"#;
+
 fn run_osascript(script: &str) -> Result<(), String> {
-    Command::new("osascript")
-        .args(["-e", script])
+    osascript("AppleScript", script, &[]).map(drop)
+}
+
+/// Betik sabittir. Tanınan adları yalnızca ayrı argv değerleri olarak geçir.
+fn osascript(language: &str, script: &str, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-l", language, "-e", script])
+        .args(args)
         .output()
-        .map_err(|e| format!("AppleScript hatası: {}", e))?;
-    Ok(())
+        .map_err(|e| format!("osascript başlatılamadı: {e}"))?;
+    if !output.status.success() {
+        let reason = String::from_utf8_lossy(&output.stderr);
+        if ["-1743", "-1719", "-25211", "1002"]
+            .iter()
+            .any(|code| reason.contains(code))
+        {
+            return Err("Millow'un Erişilebilirlik ve Otomasyon izinlerini kontrol edin".into());
+        }
+        return Err(format!("macOS komutu başarısız: {}", reason.trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osascript_passes_arguments_verbatim_and_reports_failures() {
+        let text = "Sınama \" & return & \"";
+        assert_eq!(
+            osascript(
+                "JavaScript",
+                "function run(argv) { return argv[0] }",
+                &[text]
+            )
+            .unwrap(),
+            text
+        );
+        assert!(run_osascript("error \"Sınama\"").is_err());
+        assert!(osascript("JavaScript", SWITCH_APP, &["MillowNoSuchAppXYZ"]).is_err());
+    }
 }

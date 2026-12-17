@@ -5,6 +5,6 @@
     <key>NSMicrophoneUsageDescription</key>
     <string>Millow konuşmanızı metne dönüştürmek için mikrofona erişim gerektirir.</string>
     <key>NSAppleEventsUsageDescription</key>
-    <string>Millow metni aktif uygulamaya yazmak için erişim gerektirir.</string>
+    <string>Millow, metni yazmak ve sesli komutlarınızla uygulamaları yönetmek için Sistem Olayları’na erişir.</string>
 </dict>
 </plist>
