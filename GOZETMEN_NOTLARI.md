@@ -192,6 +192,7 @@ Güçlü bulgular:
 
 Açık tek kalem:
 - [BLOKER-HAFİF] Gerçek mikrofon + Groq ile canlı uçtan uca test (dikte + sesli komut + Milov) henüz yapılmadı — merge öncesi kullanıcıyla canlı test planlandı; sonucu bu dosyaya işlenecek.
+  - [ÇÖZÜLDÜ - c0bff88] Kullanıcıyla gerçek mikrofon ve Groq üzerinden denendi. Ctrl+Space ile “Bugün hava güzel” yazıldı, “Aşağı kaydır” komutunda Millow kaynaklı kaydırma olayı alındı. Tuşsuz “Milov mavi kalem” denemesinde yalnızca “mavi kalem” yazıldı. Sonunda dinleme kapandı. Son kapanışın “Milov dur” komutundan kaynaklandığı kesinleştirilemedi.
 
 ---
 
