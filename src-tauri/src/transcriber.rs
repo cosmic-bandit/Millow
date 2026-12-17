@@ -361,6 +361,8 @@ pub struct TranscribeContext {
     pub ai_editing: bool,
     pub editing_mode: String,
     pub format_commands: bool,
+    pub voice_control: bool,
+    pub hallucination_filters: Vec<String>,
     pub dictionary: Vec<String>,
     pub writing_style: String,
     pub active_app: Option<String>,
@@ -511,7 +513,6 @@ impl GeminiTranscriber {
         groq_key: &str,
     ) -> Result<TranscribeResult, String> {
         let total_started = std::time::Instant::now();
-        let asr_started = std::time::Instant::now();
 
         // Çeviri modunda Groq translate endpoint kullan
         let (url, lang) = match mode {
@@ -569,11 +570,24 @@ impl GeminiTranscriber {
             .json()
             .map_err(|e| format!("Groq JSON hatası: {}", e))?;
 
+        self.process_groq_response(groq_resp, mode, ctx, total_started)
+    }
+
+    fn process_groq_response(
+        &self,
+        groq_resp: GroqResponse,
+        mode: &TranscribeMode,
+        ctx: &TranscribeContext,
+        total_started: std::time::Instant,
+    ) -> Result<TranscribeResult, String> {
+        // Bir kısmı elenmiş cümle tek başına komut gibi görünebilir.
+        let mut complete = true;
         // Segment bazlı no_speech_prob filtrelemesi
         let raw_text = if let Some(ref segments) = groq_resp.segments {
             let mut filtered_segments = Vec::new();
             for seg in segments {
                 if seg.no_speech_prob > 0.5 {
+                    complete &= seg.text.trim().is_empty();
                     println!(
                         "🚫 Segment no_speech_prob={:.2} filtrelendi: [{}]",
                         seg.no_speech_prob,
@@ -593,16 +607,15 @@ impl GeminiTranscriber {
         };
 
         // Whisper hallucination filtresi — config'den oku
-        let cfg_h = crate::config::MillowConfig::load().hallucination_filters;
-        let hallucinations: Vec<&str> = cfg_h.iter().map(|s| s.as_str()).collect();
+        let hallucinations = &ctx.hallucination_filters;
         // Tam eşleşme → tamamen boşalt
-        let mut text = if hallucinations.iter().any(|h| raw_text == *h) || raw_text.len() < 3 {
+        let mut text = if hallucinations.contains(&raw_text) || raw_text.len() < 3 {
             println!("🚫 Whisper hallucination filtrelendi: [{}]", raw_text);
             String::new()
         } else {
             // Metnin sonundaki/içindeki hallucination'ları temizle
             let mut cleaned = raw_text.clone();
-            for h in &hallucinations {
+            for h in hallucinations {
                 cleaned = cleaned.replace(h, "");
             }
             cleaned = cleaned.trim().to_string();
@@ -615,6 +628,19 @@ impl GeminiTranscriber {
             cleaned
         };
 
+        // Sözlük, biçimlendirme ve Gemini çıktılarından komut türetme.
+        // Çeviride gelen metin kullanıcının özgün sözü değil, çevirisidir.
+        if ctx.voice_control
+            && !matches!(mode, TranscribeMode::Translate { .. })
+            && complete
+            && !raw_text.is_empty()
+            && text == raw_text
+        {
+            if let Some(command) = crate::voice_control::recognize(&raw_text) {
+                return Ok(command);
+            }
+        }
+
         if matches!(mode, TranscribeMode::Dictation) {
             text = apply_dictionary_terms(&text, &ctx.dictionary);
             if ctx.format_commands {
@@ -622,7 +648,7 @@ impl GeminiTranscriber {
             }
         }
 
-        let asr_ms = asr_started.elapsed().as_millis();
+        let asr_ms = total_started.elapsed().as_millis();
         let mut refinement_ms = 0;
         let editing_mode = EditingMode::from_config(&ctx.editing_mode);
 
@@ -973,6 +999,62 @@ impl GeminiTranscriber {
 mod tests {
     use super::*;
 
+    fn groq_result(json: &str, mode: TranscribeMode, ctx: &TranscribeContext) -> TranscribeResult {
+        GeminiTranscriber::with_keys("gemini-3.5-flash", None, None)
+            .process_groq_response(
+                serde_json::from_str(json).unwrap(),
+                &mode,
+                ctx,
+                std::time::Instant::now(),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn local_control_precedes_gemini_and_dictation_edits() {
+        let ctx = TranscribeContext {
+            voice_control: true,
+            ai_editing: true,
+            dictionary: vec!["Başka | sesi artır".into()],
+            ..Default::default()
+        };
+        for mode in [TranscribeMode::Dictation, TranscribeMode::Command] {
+            let result = groq_result(r#"{"text":"Sesi artır."}"#, mode, &ctx);
+            assert_eq!(result.action.as_deref(), Some("volume_up"));
+            assert_eq!(result.text, "Sesi artır.");
+        }
+    }
+
+    #[test]
+    fn disabled_control_and_translation_always_keep_dictation() {
+        let input = r#"{"text":"Sesi artır."}"#;
+        let mut ctx = TranscribeContext::default();
+        assert_eq!(groq_result(input, TranscribeMode::Dictation, &ctx).result_type, "dictation");
+        ctx.voice_control = true;
+        let translate = TranscribeMode::Translate { target_lang: "en".into() };
+        assert_eq!(groq_result(input, translate, &ctx).result_type, "dictation");
+    }
+
+    #[test]
+    fn filtering_and_dictionary_substitutions_cannot_create_commands() {
+        let ctx = TranscribeContext {
+            voice_control: true,
+            dictionary: vec!["sesi artır | örnek".into()],
+            hallucination_filters: vec!["dedi".into()],
+            ..Default::default()
+        };
+        for input in [
+            r#"{"text":"örnek"}"#,
+            r#"{"text":"sesi artır dedi"}"#,
+            r#"{"segments":[{"text":"sesi artır","no_speech_prob":0.1},{"text":"dedim","no_speech_prob":0.7}]}"#,
+        ] {
+            let result = groq_result(input, TranscribeMode::Dictation, &ctx);
+            assert_eq!(result.text, "sesi artır");
+            assert_eq!(result.result_type, "dictation");
+            assert!(result.action.is_none());
+        }
+    }
+
     #[test]
     fn test_build_refinement_prompt() {
         let transcriber =
@@ -986,6 +1068,7 @@ mod tests {
             active_app: None,
             whisper_mode: false,
             last_transcription: None,
+            ..Default::default()
         };
         let prompt = transcriber.build_refinement_prompt("test", &ctx);
         assert!(prompt.contains("Millow, Rust"));
@@ -1069,6 +1152,7 @@ mod tests {
             active_app: None,
             whisper_mode: false,
             last_transcription: None,
+            ..Default::default()
         };
         assert!(transcriber
             .build_dictation_prompt(&context)

@@ -7,6 +7,7 @@ mod config;
 mod secrets;
 mod transcriber;
 mod typer;
+mod voice_control;
 
 use audio::AudioEngine;
 use config::MillowConfig;
@@ -90,6 +91,8 @@ fn build_context(config: &MillowConfig, last_transcription: Option<String>) -> T
         ai_editing: config.ai_editing,
         editing_mode: config.editing_mode.clone(),
         format_commands: config.format_commands,
+        voice_control: config.voice_control,
+        hallucination_filters: config.hallucination_filters.clone(),
         dictionary: config.custom_dictionary.clone(),
         writing_style: config.writing_style.clone(),
         active_app: get_active_app(),

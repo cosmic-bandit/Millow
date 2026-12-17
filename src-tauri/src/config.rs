@@ -19,6 +19,9 @@ pub struct MillowConfig {
     pub translation_target: String,
     /// Sesli komutlar aktif mi
     pub commands_enabled: bool,
+    /// Groq çıktısında tam cümleyle sesli kontrol
+    #[serde(default = "default_true")]
+    pub voice_control: bool,
     /// Uyandırma kelimesi aktif mi
     pub wakeword_enabled: bool,
     /// Uyandırma kelimesi
@@ -170,6 +173,7 @@ impl Default for MillowConfig {
             translation_enabled: false,
             translation_target: "en".into(),
             commands_enabled: true,
+            voice_control: true,
             wakeword_enabled: true,
             wakeword: "millow".into(),
             wakeword_stop: "millow bye bye".into(),
@@ -317,6 +321,15 @@ mod tests {
         assert_eq!(config.model, "gemini-3.5-flash");
         assert_eq!(config.hotkey, "Alt+Space");
         assert_eq!(config.editing_mode, "clean");
+    }
+
+    #[test]
+    fn voice_control_defaults_on_and_preserves_explicit_opt_out() {
+        let mut legacy: MillowConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.voice_control);
+        legacy.voice_control = false;
+        let json = serde_json::to_string(&legacy).unwrap();
+        assert!(!serde_json::from_str::<MillowConfig>(&json).unwrap().voice_control);
     }
 
     #[test]

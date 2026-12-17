@@ -50,6 +50,7 @@ interface MillowConfig {
   translation_enabled: boolean;
   translation_target: string;
   commands_enabled: boolean;
+  voice_control: boolean;
   wakeword_enabled: boolean;
   wakeword: string;
   wakeword_stop: string;
@@ -432,6 +433,18 @@ function App() {
 
             <div className="settings-group">
               <div className="settings-group-title">Etkileşim</div>
+              <label className="setting-row toggle">
+                <span>Sesli kontrol</span>
+                <input
+                  type="checkbox"
+                  aria-describedby="voice-control-help"
+                  checked={config.voice_control}
+                  onChange={(event) => updateConfig({ voice_control: event.target.checked })}
+                />
+              </label>
+              <p className="setting-help" id="voice-control-help">
+                Groq ile Dikte ve Komut modlarında çalışır. “Sesi artır” veya “Ekran görüntüsü al” gibi komutları tek başına söyleyin.
+              </p>
               <label className="setting-row">
                 <span>Kısayol Tuşu</span>
                 <select value={config.hotkey} onChange={(e) => updateConfig({ hotkey: e.target.value })}>
